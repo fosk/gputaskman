@@ -32,10 +32,10 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           version: "0.13.6"
           python-version: "3.13"
@@ -67,7 +67,7 @@ jobs:
         run: |
           $p = Start-Process dist\gputaskman-gui\gputaskman-gui.exe -ArgumentList "--help" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "gputaskman-gui.exe --help exited with $($p.ExitCode)" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: gputaskman-gui-windows-${{ matrix.arch }}
           path: dist/gputaskman-gui-windows-${{ matrix.arch }}.zip*
@@ -88,10 +88,10 @@ jobs:
             runner: ubuntu-22.04-arm
             elf: "b7"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           version: "0.13.6"
           python-version: "3.13"
@@ -106,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           bundle=dist/gputaskman-gui
-          if find "$bundle" -type f \( -name 'libnvidia-ml.so*' -o -name 'libcuda.so*' -o -name 'libamd_smi.so*' -o -name 'libdxcore.so*' \) | grep -q .; then
+          if find "$bundle" -type f \( -name 'libnvidia-ml.so*' -o -name 'libcuda.so*' -o -name 'libamd_smi.so*' -o -name 'libdxcore.so*' -o -name 'librocdxg.so*' \) | grep -q .; then
             echo "Driver libraries must not be bundled"; exit 1
           fi
           machine=$(od -An -tx1 -j18 -N1 "$bundle/gputaskman-gui" | tr -d ' ')
@@ -117,7 +117,7 @@ jobs:
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           "dist/$name/gputaskman-gui" --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: gputaskman-gui-linux-${{ matrix.arch }}
           path: dist/gputaskman-gui-linux-${{ matrix.arch }}.tar.gz*
@@ -127,10 +127,10 @@ jobs:
     name: macOS arm64
     runs-on: macos-latest  # Apple Silicon
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           version: "0.13.6"
           python-version: "3.13"
@@ -149,7 +149,7 @@ jobs:
           name=gputaskman-gui-macos-arm64
           ditto -c -k --keepParent dist/pkg "dist/$name.zip"
           (cd dist && shasum -a 256 "$name.zip" > "$name.zip.sha256")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: gputaskman-gui-macos-arm64
           path: dist/gputaskman-gui-macos-arm64.zip*
@@ -163,7 +163,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

@@ -35,7 +35,7 @@ jobs:
       tag: ${{ steps.push.outputs.tag }}
       sha: ${{ steps.push.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: gui
           fetch-depth: 0
@@ -85,7 +85,7 @@ jobs:
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.0
         if: steps.find.outputs.skip == 'false'
         with:
           version: "0.13.6"
