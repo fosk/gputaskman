@@ -1,7 +1,9 @@
-"""GUI (tkinter) smoke test: renders a realistic snapshot built from the real data classes.
+"""GUI tests: the headless TUI adapter (no display needed), the tkinter window and the replay window.
 
-It guards the GUI against upstream renames in Snapshot / ProcRow / ProcGpu / LlmView / DeviceTelemetry.
-Skipped where no display is available (CI runs it under xvfb-run on Linux).
+The GUI runs app.GpuTaskManager's own render methods with fake widgets. These tests fail when an upstream
+change breaks that contract (a renamed widget id, attribute or render method), so the automatic sync
+workflow refuses to publish a GUI that would break. Window tests are skipped without a display
+(CI runs them under xvfb-run on Linux).
 """
 
 from __future__ import annotations
@@ -25,7 +27,8 @@ from gputaskman.gguf import GgufInfo
 from gputaskman.llm import LlmView, Segment, ServerInfo
 from gputaskman.pdh import ProcGpu
 from gputaskman.procinfo import MappedModel, ProcDetail
-from gputaskman.report import to_dict
+from gputaskman.host import HostProc, HostSample
+from gputaskman.report import to_dict, to_json_dict
 from gputaskman.telemetry import DeviceTelemetry
 
 G, M = 1 << 30, 1 << 20
@@ -68,6 +71,12 @@ def make_snapshot() -> Snapshot:
                     vram_total=16 * G, vram_used=int(13 * G), shared_used=int(1.2 * G), procs=rows, backend="wddm")
 
 
+def make_host() -> HostSample:
+    procs = [HostProc(4120, "llama-server.exe", 3 * G, None, 35.0), HostProc(880, "dwm.exe", 300 * M, None, 1.5)]
+    return HostSample(cpu_pct=30.0, per_core=[10.0, 50.0, 95.0, 5.0], logical=4, physical=2, ram_total=64 * G,
+                      ram_used=26 * G, ram_available=30 * G, swap_total=16 * G, swap_used=1 * G, procs=procs)
+
+
 def _display_available() -> bool:
     if tk is None:
         return False
@@ -76,50 +85,128 @@ def _display_available() -> bool:
     return True
 
 
+class GuiHeadlessTest(unittest.TestCase):
+    """The TUI logic driven without a window: runs everywhere, display or not."""
+
+    def setUp(self) -> None:
+        if tk is None:
+            self.skipTest("Python built without tkinter")
+        from gputaskman import gui
+
+        self.gui = gui
+        p = patch.object(gui.tui, "BACKEND", "nvml")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def apply(self, snapshots, **kwargs):
+        shim = self.gui.Headless(gpu_index=None, **kwargs)
+        with self.gui.capture() as tokens:
+            shim.apply_all(snapshots, make_host() if shim.system else None)
+        return shim, tokens
+
+    def test_table_rows_summary_and_inspector(self) -> None:
+        shim, tokens = self.apply([make_snapshot()])
+        table = shim.fakes["#procs"]
+        keys = [key for key, _ in table.rows]
+        self.assertEqual(keys[0], "4120")  # sorted by VRAM, largest first
+        self.assertTrue(any(k.startswith("~summary") for k in keys))  # unattributed VRAM has its own grey row
+        self.assertIn("RAM", table.columns.values())
+        self.assertEqual(shim.selected_key, "4120")  # the LLM is auto-selected
+        inspector = shim.fakes["#inspector"]
+        self.assertIn("llama-server.exe", inspector.border_title)
+        self.assertTrue(any(item[0] == "bar" for item in tokens.items))  # the VRAM and model bars became tokens
+        self.assertTrue(any(item[0] == "spark" for item in tokens.items))  # the RAM/CPU histories too
+        self.assertIsNotNone(shim.fakes["#device"].content)
+        self.assertIsNotNone(shim.fakes["#system"].content)
+
+    def test_multi_gpu_and_no_system(self) -> None:
+        shim, _ = self.apply([make_snapshot(), make_snapshot()], system=False)
+        table = shim.fakes["#procs"]
+        self.assertIn("GPU", table.columns)
+        self.assertNotIn("RAM", table.columns.values())
+        self.assertIn("0:4120", [key for key, _ in table.rows])
+        self.assertIn("1:4120", [key for key, _ in table.rows])
+        for index, snap in enumerate(shim.snapshots):
+            shim._use_history(index)
+            for chart in shim.available_charts:
+                shim.chart_series(chart, snap.nv)
+            self.assertIn("Recent samples", shim.chart_note(index, snap))
+
+    def test_rich_styles_become_colours(self) -> None:
+        self.assertEqual(self.gui.color_hex("bold magenta"), "#e879f9")
+        self.assertEqual(self.gui.color_hex("", "#123456"), "#123456")
+        self.assertTrue(self.gui.color_hex("grey62").startswith("#"))
+
+
 @unittest.skipUnless(_display_available(), "no display for tkinter")
-class GuiRenderTest(unittest.TestCase):
+class GuiWindowTest(unittest.TestCase):
     def setUp(self) -> None:
         from gputaskman import gui
 
         self.gui = gui
-        patches = [patch.object(gui.GpuTaskManagerGui, "start_poller", lambda self: None),
-                   patch.object(gui.GpuTaskManagerGui, "drain", lambda self: None),
-                   patch.object(gui, "enumerate_adapters", lambda: [ADAPTER])]
-        for p in patches:
+        for p in (patch.object(gui.Poller, "run", lambda self: None),
+                  patch.object(gui.LiveView, "drain", lambda self: None),
+                  patch.object(gui.tui, "BACKEND", "nvml"),
+                  patch.object(gui.tui, "enumerate_adapters", lambda: [ADAPTER])):
             p.start()
             self.addCleanup(p.stop)
         try:
-            self.app = gui.GpuTaskManagerGui()
+            self.root = tk.Tk()
         except tk.TclError as error:
             self.skipTest(f"tkinter cannot open a window here: {error}")
-        self.addCleanup(self.app.destroy)
-        self.app.withdraw()
+        self.addCleanup(self.root.destroy)
+        self.root.withdraw()
+        self.view = gui.build_live(self.root, gpu_index=None, interval=1.0)
+        self.addCleanup(self.view.close)
 
-    def test_renders_snapshot(self) -> None:
-        snap = make_snapshot()
+    def test_live_window_renders(self) -> None:
         for _ in range(3):  # several samples, so the charts have history
-            self.app.apply(snap, 0.01)
-        self.app.update_idletasks()
-        rows = self.app.tree.get_children()
-        self.assertEqual(rows[0], "4120")  # sorted by VRAM, largest first
-        self.assertEqual(self.app.selected_key, "4120")  # the LLM is auto-selected
-        self.assertIn("qwen3:14b", self.app.insp.get("1.0", "end"))
-        self.assertIn("weights", self.app.insp.get("1.0", "end"))
-        self.assertIn("RTX 4080 SUPER", self.app.title_lbl.cget("text"))
+            self.view.apply([make_snapshot()], make_host(), 0.01)
+        self.root.update_idletasks()
+        rows = self.view.tree.get_children()
+        self.assertEqual(rows[0], "4120")
+        self.assertIn("weights 8.10 GB", self.view.insp.get("1.0", "end"))
+        self.assertIn("RTX 4080 SUPER", self.view.device.get("1.0", "end"))
+        self.assertEqual(len(self.view.charts[0]), 8)
 
-    def test_sort_filter_and_inspect_every_row(self) -> None:
-        snap = make_snapshot()
-        self.app.apply(snap, 0.01)
-        for column, *_ in self.gui.COLUMNS:
-            self.app.on_sort(column)
-            self.app.on_sort(column)
-        self.app.show_all.set(True)
-        self.app.refresh_table()
-        for key in self.app.tree.get_children():
-            self.app.selected_key = key
-            self.app.render_inspector()
-        self.assertEqual(len(self.app.tree.get_children()), len(snap.procs))
+    def test_controls_sort_select_and_multi_gpu(self) -> None:
+        view = self.view
+        view.apply([make_snapshot()], make_host(), 0.01)
+        for name, _ in view.shim.sorts:
+            view.on_sort(name)
+        for var, handler in ((view.show_all, view.on_toggle_all), (view.slim, view.on_toggle_slim),
+                             (view.paused, view.on_pause)):
+            var.set(True)
+            handler()
+        view.chart_box.set("GPU")
+        view.on_chart_change()
+        for key in view.tree.get_children():
+            view.tree.selection_set(key)
+            view.on_select()
+        view.apply([make_snapshot(), make_snapshot()], make_host(), 0.01)
+        self.assertIn("GPU", view.tree.cget("columns"))
+        self.assertEqual(len(view.charts), 2)
 
+    def test_replay_window(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "session.jsonl")
+            with open(path, "w", encoding="utf-8") as fh:
+                for i in range(5):
+                    snap = make_snapshot()
+                    snap.taken = 1_800_000_000 + i
+                    snap.vram_used = (10 + i % 3) * G
+                    fh.write(json.dumps(to_json_dict(snap), default=str) + "\n")
+            replay = self.gui.open_replay(self.root, path)
+            self.assertIsNotNone(replay)
+            replay.move(lambda: replay.playback.step(1))
+            replay.peak()
+            self.assertEqual(replay.playback.index, 2)  # earliest frame with the highest recorded vram_used
+            self.assertEqual(len(replay.tree.get_children()), 4)
+            self.assertIn("Snapshot: 3 / 5", replay.info.get("1.0", "end"))
+            replay.close()
+            replay.winfo_toplevel().destroy()
 
 
 class GuiDataTest(unittest.TestCase):

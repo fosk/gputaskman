@@ -166,25 +166,31 @@ skips the consistency check, so do not use it after changing dependencies.
 ## Graphical UI (Windows)
 
 A windowed alternative to the terminal UI, built on tkinter (part of Python, no extra dependencies).
-Same collector, same numbers, same provenance markers.
-Not yet validated on GPU hardware: checked only with simulated snapshots under Linux/Xvfb.
+It does not re-implement the TUI: it runs `app.GpuTaskManager`'s own logic headless (row filter, grey
+summary rows, VRAM header, RAM/CPU panel, inspector, multi-GPU view, chart series) and draws its output
+with native widgets. Same collector, same numbers, same provenance markers, and it follows upstream changes.
+Not yet validated on GPU hardware beyond Windows x64: checked with simulated snapshots under Linux/Xvfb.
 
 ```powershell
-uv run --locked gputaskman-gui          # or: .\.venv\Scripts\gputaskman-gui.exe
-uv run --locked python -m gputaskman.gui --gpu 1 --interval 2
+uv run --locked gputaskman-gui                      # all GPUs; or: .\.venv\Scripts\gputaskman-gui.exe
+uv run --locked gputaskman-gui --gpu 1 --interval 2
+uv run --locked gputaskman-gui --replay session.jsonl   # play back a `gputaskman record` file
 ```
 
-It shows the VRAM bar by process kind, eight trend charts, a sortable process table (click a column
-heading) and an inspector with the LLM weights / KV cache / compute split. Toolbar: GPU picker,
-refresh rate, all processes, pause, Export JSON (feeds `gputaskman diff`), Copy report, Help and,
-when not elevated, Run as admin (needed for runtime and file details of protected processes).
-Shortcuts: F1 help, Ctrl+S export, Ctrl+P pause, Ctrl+A all processes.
+- **Live view:** VRAM bar by process kind, RAM/CPU panel, eight trend charts per GPU (or one metric from
+  the Charts dropdown), process table with the TUI's columns and grey rows for hidden and unattributed VRAM,
+  inspector with the LLM weights / KV cache / compute split. Click VRAM, GPU%, Shared, Paged, Process, RAM
+  or CPU% to sort. View menu: All processes (Ctrl+A), Slim monitoring (Ctrl+M), Pause (Ctrl+P).
+- **File menu:** Export JSON snapshot (feeds `gputaskman diff`), Copy text report, Record session (appends
+  the same `--json` lines as `gputaskman record`), Open recording (Ctrl+O), Run as administrator.
+- **Replay window:** `replay.Playback` timing, play/pause, step, speed, jump to peak GPU memory and a
+  clickable timeline of recorded GPU memory; the process table shows each recorded snapshot.
 
 The `GUI preview build` workflow (`.github/workflows/build-gui.yml`) builds Windows x64/ARM64,
 Linux x64/arm64 and a macOS arm64 `.app` on every push to the `gui` branch.
-Pushing a tag such as `gui-v0.1` also publishes them as a permanent (pre-)release.
+Pushing a tag such as `gui-v0.6.0` also publishes them as a permanent (pre-)release.
 `sync-upstream.yml` checks shanselman/gputaskman daily: when a new `vX.Y.Z` appears it merges it into
-`gui`, runs every test (including a GUI render test under Xvfb) and publishes `gui-vX.Y.Z`. A merge
+`gui`, runs every test (including the GUI tests under Xvfb) and publishes `gui-vX.Y.Z`. A merge
 conflict or failing test publishes nothing and opens an issue instead.
 
 Portable build without a console window:
