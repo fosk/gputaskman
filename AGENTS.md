@@ -15,15 +15,23 @@ these rules:
    `ProcGpu.dedicated` only. `ProcGpu.shown_vram` (`pdh.py`: measured, else inferred, else `None`)
    is for display, sorting, model selection, and scan priority, never for totals. Inferred WSL rows
    sit *under* the `vmwp.exe` VM total and are never added to it again.
+   Container local-owner guesses likewise use `inferred`, never measured bytes or engine readings.
+   Keep measured NVML counters on separate host-PID rows (`origin="nvml"`); those PIDs have unresolved
+   local ownership, not proof of being outside the container. Never budget model segments from a guess.
 2. **Unknown is not zero.** Unavailable counters are `null` in JSON and `n/a` or blank in the UI.
    A measured zero stays `0`. Engine availability is independent of VRAM availability.
 3. **Windows per-process memory uses `Local Usage` / `Non Local Usage`**, not `Dedicated Usage`,
    which counts shared surfaces against `dwm.exe`, `csrss.exe`, and the owning app. The adapter
-   counter is the reference total.
-4. **Model evidence has a ladder:** `api` > `mapped` > `cmdline` > `installed`. App settings mean
+   counter is the reference total. On Linux amdgpu (`drm.py`), a process gets bytes only when all its
+   DRM clients are provably private (one holder, render node, every `drm-shared-*` is 0); never
+   compute resident minus shared, since the two count by different placements.
+4. **Model evidence has a ladder:** `api` > `mapped` > `cmdline` > `path-arg` > `installed`. App settings mean
    *selected*. Log events are *timestamped history*, not current residency. Model-store folders only
    supply friendly names. Name-based hints (`kind_hint`, the `decision?` category) never change the
-   evidence or the KV-cache math.
+   evidence or the KV-cache math. A `path-arg` alone is informational: no process classification,
+   API probing, full GGUF-header reads or weights/KV estimates. It never counts toward *confirmed*;
+   only `api`, `mapped` and `cmdline` can corroborate each other. Keep fallback discovery bounded
+   and exclude the same secret-flag values the inspector redacts.
 5. **Markers mean what they say.** `*` means only one explanation fits, or every explanation gives
    exactly the same bytes (near-equal is not enough). `?` is a heuristic owner. Caches, such as WSL
    foreign-context sizes in `~/.cache/gputaskman/`, only rank candidates and never prove ownership.
@@ -46,21 +54,31 @@ these rules:
 
 ```
 cli.py ──► Collector.sample()  (collector.py)
-            ├─ adapters        dxgi.py (Windows) / linux.enumerate_adapters / macos.enumerate_adapters
-            ├─ counters        pdh.py GpuCounters (Windows PDH) / linux.py LinuxCounters (NVML) /
-            │                  macos.py MacCounters (IOKit Metal clients + footprint poller)
-            ├─ device metrics  nvml.py (macOS: MacCounters.device from IOKit)
+            ├─ adapters        dxgi.py (Windows; tcc.py adds NVIDIA TCC GPUs that DXGI omits) / linux.enumerate_adapters / macos.enumerate_adapters
+            ├─ counters        pdh.py GpuCounters (Windows PDH) / tcc.py TccCounters (NVML, TCC GPUs on Windows) /
+            │                  linux.py LinuxCounters (NVML, + drm.py for amdgpu, Intel, Mali, Asahi) /
+            │                  macos.py MacCounters (IOKit Metal clients + footprint poller: dirty and swapped graphics bytes)
+            ├─ device metrics  nvml.py; drm.py read_device (AMD and Intel, Linux) (macOS: MacCounters.device from IOKit)
             ├─ WSL host        wslhost.py: HostStream (powershell PDH via interop), ContextTracker
             ├─ processes       procinfo.py: runtime DLLs, mapped files, cmdline, classify()
             ├─ model naming    stores.py (Ollama, LM Studio, Hugging Face), gguf.py (header, kind, sizes)
             ├─ LLM detail      llm.py: buffer logs, ServerProber (local APIs), build_view()
             └─ app adapters    handy.py (settings + bounded log tail)
          ──► Snapshot ──► app.py (Textual TUI) / report.py (text and JSON)
+cli.py ──► HostSampler.sample()  (host.py: system RAM/CPU, OS-reported; sampled beside the Collector, not in Snapshot)
 cli.py diff ──► diff.py: compares two saved --json snapshots (no collection)
+cli.py record ──► record.py: appends one --json snapshot per interval (Collector, or LiveCollectors on Windows, sampled as the TUI does)
+cli.py summary ──► summary.py: averages and peaks of a saved record file, per run (no collection)
+cli.py compare ──► compare.py: compares two recorded runs, or two runs in one file (no collection)
+cli.py replay ──► replay.py: plays a record JSONL file offline (no collection)
 ```
 
 The backend is chosen at import time in `collector.py`: `BACKEND` is `wddm` on Windows, `nvml` on
-native Linux, `wsl` under WSL, and `metal` on macOS. One-shot output (`--once`, `--json`) uses `scan_budget=None` to
+native Linux, `wsl` under WSL, and `metal` on macOS. On native Linux, `Collector.backend` becomes `drm`
+when the selected GPU is an amdgpu or Intel i915 card (device readings from sysfs, processes from DRM
+fdinfo). An Intel card has no device-wide memory counter: its VRAM used is a sum over visible clients and
+its total is a PCI window size, so both carry `report.INTEL_MEMORY_NOTE`, and a total of 0 is unknown. One-shot
+output (`--once`, `--json`) uses `scan_budget=None` to
 identify everything immediately; the TUI spreads scans across refreshes.
 
 ## Where to change things
@@ -73,8 +91,14 @@ identify everything immediately; the TUI spreads scans across refreshes.
 | Support an app that reads and closes its model | `handy.py` as the template | Read-only settings plus a bounded, mtime-cached log tail; never read transcription content. Generalize into data-driven adapters once a second app needs one |
 | Add a GPU vendor or backend | `dxgi.py`, `collector.py`, a new module | Pair devices by LUID or PCI bus ID, never by name or index; load vendor DLLs by absolute system path |
 | Add a column or JSON field | `report.py` and `app.py` | Follow the null rules above; update the README tables. If it is a measured byte count, consider adding it to `diff.py` `MEASURED` |
-| Change snapshot comparison | `diff.py` | Works only on saved `--json` files, never live state. Compare measured fields directly; keep runtime-reported and estimated values in their own sections; an absent row is `not listed`, not zero |
+| Change snapshot comparison | `diff.py` | Works only on saved `--json` files, never live state. Compare measured fields directly; keep runtime-reported and estimated values in their own sections; an absent row is `not listed`, not zero. Refuse only when both snapshots name conflicting adapters (vendor, PCI address, a non-Windows key); when they cannot be compared, warn (`name-only`) instead, because a Windows LUID changes at boot and `diff` has no override flag. A PID whose two `started_at` values are both valid and more than `SAME_PROCESS_SECS` apart is a different process: no pairing rule may join it (unknown or malformed start times never conflict, so older snapshots pair as before) |
+| Change system RAM/CPU | `host.py` | Machine memory and load as the OS reports them: never GPU bytes, never added to `Snapshot.attributed`, and `diff` ignores it. Unknown is `None`/`null` and a failure carries a reason, never zeros. The JSON key is `system` because `host` already means the WSL Windows host. Windows uses the NT process list (psutil per process takes about 6 s per pass for 1,000 processes), checked against psutil at startup; CPU rates are keyed by `(pid, create_time)` so a reused PID never inherits another process's history (on the psutil path, `is_running()` is what makes psutil drop its cached object for a reused PID; keep that call) |
 | Change WSL matching | `wslhost.py` `ContextTracker` | Keep `tests/test_wslhost.py` replays passing; they are measured sequences |
+| Change TCC support | `tcc.py`, the win32 `enumerate_adapters` wrapper in `collector.py` | NVML only, never a PDH query (Windows publishes no counters for a TCC GPU). NVML is asked once per process; TCC GPUs are paired to DXGI only when the domainless address is unambiguous (PCI domain 0), while the full domain stays in TCC identity and its synthetic LUID. Append after listed adapters so no existing GPU index moves. A process whose memory NVML hides is `n/a` with `attributed` unknown, never 0. No model breakdown (it needs the shared counter). `--list-gpus` distinguishes a successful empty probe from a failed/incomplete probe. Keep `tests/test_tcc.py` passing; mocks do not validate TCC hardware |
+| Change recording | `record.py`, `cli.py` `record_main` | Every line must equal the `--json` object (`report.to_json_dict`, which `dump()` also uses), so unknown stays `null` and nothing is added or summed. Append only, one compact line per sample, flushed as it is written: Ctrl+C or a kill keeps every finished sample, and an interrupted sample writes nothing. Sample the way the TUI does (budgeted scanning, `LiveCollectors` on Windows so a GPU disable/re-enable is recorded as unavailable with a reason); never add a probe, `scan_budget=None`, or `psutil.open_files()` |
+| Change record summaries | `summary.py` | Reads a saved record file only. Readings are shown as recorded (never capped); `null` is skipped, never 0, and a metric with no readings is omitted. Process VRAM peaks use measured `vram_bytes` only (same `(host, name)` summed within a sample). Recorded `graphics_swapped_bytes` has its own peak, summed the same way and never added to the VRAM peak. The list is ordered by the larger of the two peaks. The text column is omitted when a run has no such readings. The VRAM used peak also records `peak_at`, the earliest sample's `taken` at that reading; the time is not added to the bytes. Unparseable lines are skipped and counted. Runs split at a GPU/backend change, a backwards `taken`, or a gap longer than `RUN_GAP_FACTOR` times the median interval or `RUN_GAP_MIN` seconds, whichever is longer |
+| Change recording comparison | `compare.py`, `cli.py` `compare_main` | Offline: read `record` files only, never sample the GPU. One run from each file; run numbers are 1-based, and a file with one run is selected itself. Several runs and no selector lists the runs and the flag that selects one. Device peak and sample-average use recorded `vram_used` (`null` skipped, a measured 0 kept). With `--vram-above-gib`, seconds strictly above that threshold are charged to the earlier sample of each forward interval whose two ends both have a finite `taken` and `vram_used`; a missing reading is a break and is not bridged, the last sample adds no time, and no usable interval leaves the estimate null while coverage is 0. Process groups use `summary`'s `(host, name)` peaks of measured `vram_bytes` only. A group on one side has no delta. Adapter checks are `diff`'s: a conflict refuses, a weak match warns. An increase still exits 0 |
+| Change replay | `replay.py`, `cli.py` `replay_main` | Offline: read a `record` file only, never sample the GPU. `Playback` is tested without a terminal. Use `taken` when it is strictly increasing; otherwise 1s per snapshot, labeled as not recorded time. A trailing incomplete line is skipped; any other malformed line is skipped and reported. `p` pauses on the earliest frame in the current summary run with the highest recorded `vram_used`; a run with no finite reading stays put |
 
 ## Verify
 
@@ -105,11 +129,29 @@ uv run --locked gputaskman --json
 1. Bump `project.version` in `pyproject.toml`, run `uv lock`, then confirm with `uv lock --check`.
 2. Run the tests, commit `Release vX.Y.Z`, and push `main`.
 3. `git tag -a vX.Y.Z -m "GPU Task Manager vX.Y.Z"` and `git push origin refs/tags/vX.Y.Z`.
+4. After PyPI publishes the release, update `Formula/gputaskman.rb`: set the source `url` and the
+   `gputaskman-wheel` resource to the new sdist and wheel, with SHA-256 values from
+   `https://pypi.org/pypi/gputaskman/X.Y.Z/json`. If `project.dependencies` changed, refresh the
+   other resources too. Check with `brew fetch --build-from-source` from a tap (it verifies every
+   checksum), then commit `Homebrew: gputaskman X.Y.Z` to `main`.
 
 `.github/workflows/release.yml` builds Windows x64/ARM64 and Linux x64/ARM64 archives, smoke-tests
 each extracted executable without Python, and publishes them together with checksums and generated
 notes. The build fails if the tag does not match `project.version`. A manual `workflow_dispatch`
 run builds artifacts without publishing.
+
+The `sign-windows` job signs each `gputaskman.exe` with Azure Trusted Signing (account `hanselman`,
+profile `WindowsEdgeLight`), requires `Get-AuthenticodeSignature` to report `Valid`, and rebuilds the
+ZIP and checksum with `build_portable.py --repack`. Publishing depends on it, so an unsigned Windows
+build is never released. It needs the repository secrets `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and
+`AZURE_CLIENT_SECRET`. Only gputaskman's own executable is signed; bundled Python and package
+binaries keep their upstream signatures (or none).
+
+The same workflow builds a wheel and source distribution, then publishes them to PyPI after all
+builds succeed on a tag. Trusted Publishing uses GitHub OIDC in the `pypi` environment; no API
+token is stored. The PyPI publisher must match owner `shanselman`, repository `gputaskman`,
+workflow `release.yml`, and environment `pypi`. Only the isolated publishing job has
+`id-token: write`; build jobs must not receive it.
 
 ## Contributor pull requests
 
@@ -124,6 +166,16 @@ run builds artifacts without publishing.
 ## Known limits
 
 Validated live: Windows 11 with an RTX 4080 SUPER (WDDM, plus WSL2), a Linux container with an
-RTX 3060 Ti, and macOS 26.3.1 on an M4 Mac mini (Metal; own-user processes, not run as root).
-Not yet validated on hardware: bare-metal Linux, multi-GPU systems, and GPU-backed WinML on
-Copilot+ PCs. Planned work is listed under **Next** in the README.
+RTX 3060 Ti, macOS 26.3.1 on an M4 Mac mini (Metal; own-user processes, not run as root),
+bare-metal Linux with an amdgpu Radeon RX 9070-series card plus a Radeon 610M (DRM path), and
+bare-metal Linux on a laptop with an RTX 4050 Laptop GPU plus an AMD Phoenix iGPU (NVML and DRM side by side).
+Asahi Linux on an M2 MacBook Air (`asahi` driver, no fdinfo: GPU detection, holder listing, the `~` mapped-memory estimate and the devicetree max clock) was validated by a contributor; its SMC GPU temperature/power lookup is fixture-only.
+Intel i915 (an Arc A770 with resizable BAR plus a UHD 730) was validated by a contributor, not repeated by
+the maintainer. So was an NVIDIA P102-100 in TCC mode on Windows (detection, telemetry, and per-process
+VRAM matching `nvidia-smi`), Windows 10 22H2 with an RTX 2080 SUPER (WDDM; a fixed 1 GiB D3D12
+allocation moved the adapter counter, `nvidia-smi`, and its own process row by that amount), and
+Windows 11 with two Radeon AI PRO R9700 GPUs (WDDM; one llama-server split across both had a row
+with measured VRAM on each GPU).
+Not yet validated on hardware: two discrete GPUs on Linux, two NVIDIA GPUs on Windows, Intel `xe` and Arc cards
+without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
+README.

@@ -12,9 +12,25 @@ import time
 
 _OLLAMA_BLOB = re.compile(r"^(.*)[\\/]blobs[\\/]sha256-([0-9a-f]{64})$", re.I)
 _HF_REPO = re.compile(r"[\\/]models--([^\\/]+?)--([^\\/]+)[\\/]snapshots[\\/]", re.I)
+_HF_BLOB = re.compile(r"^(.*)[/\\]models--([^/\\]+?)--([^/\\]+)[/\\]blobs[/\\]([^/\\]+)$", re.I)
+_HF_WEIGHT = re.compile(r"^model(?:-\d{1,5}-of-\d{1,5})?\.safetensors$", re.I)
+_HF_BLOB_BUDGET = 400
 _TTL = 60.0
 _ollama_cache: dict[str, tuple[float, dict[str, list[str]]]] = {}
+_hf_blob_cache: dict[str, tuple[float, dict[str, str]]] = {}
 _lms_cache: tuple[float, list[str]] | None = None
+
+
+def _layer_digests(manifest: object) -> list[str]:
+    """Digests an Ollama manifest lists. A null or malformed 'layers' (Go marshals a nil slice as null) lists none."""
+    layers = manifest.get("layers") if isinstance(manifest, dict) else None
+    digests = []
+    for layer in layers if isinstance(layers, list) else ():
+        digest = layer.get("digest") if isinstance(layer, dict) else None
+        digest = digest.removeprefix("sha256:").lower() if isinstance(digest, str) else ""
+        if digest:
+            digests.append(digest)
+    return digests
 
 
 def ollama_names(models_root: str) -> dict[str, list[str]]:
@@ -35,13 +51,11 @@ def ollama_names(models_root: str) -> dict[str, list[str]]:
         for tag in files:
             try:
                 with open(os.path.join(dirpath, tag), encoding="utf-8") as f:
-                    layers = json.load(f).get("layers", [])
-            except (OSError, ValueError, AttributeError):
+                    manifest = json.load(f)
+            except (OSError, ValueError):
                 continue
-            for layer in layers:
-                digest = str(layer.get("digest", "")).removeprefix("sha256:").lower()
-                if digest:
-                    names.setdefault(digest, []).append(f"{prefix}{model}:{tag}")
+            for digest in _layer_digests(manifest):
+                names.setdefault(digest, []).append(f"{prefix}{model}:{tag}")
     _ollama_cache[models_root] = (now, names)
     return names
 
@@ -65,6 +79,59 @@ def lmstudio_dirs() -> list[str]:
     dirs = list(dict.fromkeys(os.path.normcase(os.path.abspath(d)) for d in dirs))
     _lms_cache = (now, dirs)
     return dirs
+
+
+def hf_weight_name(path: str) -> str | None:
+    """'org/repo' when a snapshot symlink names this blob model.safetensors. The blob is not opened."""
+    m = _HF_BLOB.match(path)
+    if not m:
+        return None
+    repo_dir = os.path.join(m[1], f"models--{m[2]}--{m[3]}")
+    return _hf_weight_blobs(repo_dir, f"{m[2]}/{m[3]}").get(m[4])
+
+
+def _hf_weight_blobs(repo_dir: str, name: str) -> dict[str, str]:
+    now = time.time()
+    key = os.path.normcase(os.path.abspath(repo_dir))
+    hit = _hf_blob_cache.get(key)
+    if hit and now - hit[0] < _TTL:
+        return hit[1]
+    found: dict[str, str] = {}
+    budget = _HF_BLOB_BUDGET
+    try:
+        commits = os.scandir(os.path.join(repo_dir, "snapshots"))
+    except OSError:
+        _hf_blob_cache[key] = (now, found)
+        return found
+    try:
+        with commits:
+            for commit in commits:
+                if budget < 0:
+                    break
+                budget -= 1
+                try:
+                    if not commit.is_dir(follow_symlinks=False):
+                        continue
+                    entries = os.scandir(commit.path)
+                except OSError:
+                    continue
+                with entries:
+                    for entry in entries:
+                        if budget < 0:
+                            break
+                        budget -= 1
+                        if not _HF_WEIGHT.match(entry.name):
+                            continue
+                        try:
+                            target = os.path.basename(os.readlink(entry.path))
+                        except OSError:
+                            continue
+                        if target:
+                            found.setdefault(target, name)
+    except OSError:
+        pass
+    _hf_blob_cache[key] = (now, found)
+    return found
 
 
 def store_name(path: str, lmstudio: list[str] | None = None) -> str | None:

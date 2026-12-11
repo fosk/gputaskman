@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MACHINES = {"x64": 0x8664, "arm64": 0xAA64}  # PE machine
 ELF_MACHINES = {"x64": 0x3E, "arm64": 0xB7}  # ELF e_machine
 # Provided by Windows or the installed GPU driver, never by the portable app.
-FORBIDDEN = ("nvml.dll", "nvcuda.dll", "atiadlxx.dll", "amd_smi.dll", "libamd_smi.so", "dxgi.dll", "pdh.dll", "libnvidia-ml.so", "libcuda.so", "libdxcore.so")
+FORBIDDEN = ("nvml.dll", "nvcuda.dll", "atiadlxx.dll", "amd_smi.dll", "libamd_smi.so", "librocdxg.so", "dxgi.dll", "pdh.dll", "libnvidia-ml.so", "libcuda.so", "libdxcore.so")
 PLATFORMS = {"win-amd64": ("windows", "x64"), "win-arm64": ("windows", "arm64"),
              "linux-x86_64": ("linux", "x64"), "linux-aarch64": ("linux", "arm64")}
 
@@ -234,7 +234,8 @@ def build(output: Path, arch: str, tag: str | None = None) -> Path:
             "Press q to quit the interactive display.\n"
             "Requires Windows and an NVIDIA or AMD GPU with a current WDDM driver.\n"
             "No Python, uv, CUDA Toolkit, models, or administrator session is required.\n"
-            "This build is unsigned. No drivers or inference servers are bundled.\n"
+            "Release builds of gputaskman.exe are code-signed (Get-AuthenticodeSignature .\\gputaskman.exe).\n"
+            "No drivers or inference servers are bundled.\n"
             "Snapshots can contain local paths and model names; redact before sharing.\n\n"
             "Documentation: https://github.com/shanselman/gputaskman\n",
             encoding="utf-8",
@@ -247,7 +248,13 @@ def main() -> None:
     parser.add_argument("--arch", choices=MACHINES, required=True)
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
     parser.add_argument("--tag", help="Require a release tag matching the package version")
+    parser.add_argument("--repack", type=Path, metavar="BUNDLE",
+                        help="Re-archive an extracted Windows bundle (after code signing) instead of building")
     args = parser.parse_args()
+    if args.repack:
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        print(create_archive(args.repack.resolve(), args.output.resolve(), version, args.arch))
+        return
     print(build(args.output.resolve(), args.arch, args.tag))
 
 

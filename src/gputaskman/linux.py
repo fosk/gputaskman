@@ -1,4 +1,4 @@
-"""Linux GPU backend: adapters and per-process usage from NVML, with an honest WSL mode.
+"""Linux GPU backend: adapters and per-process usage from NVML (and DRM fdinfo for AMD), with an honest WSL mode.
 
 Native Linux: NVML attributes VRAM (running compute/graphics processes) and SM/encoder/decoder load
 (process utilization samples) to Linux PIDs, which plays the role the WDDM counters play on Windows.
@@ -69,6 +69,69 @@ def _nvml_devices() -> list[tuple[int, object]]:
 
 
 def enumerate_adapters() -> list[Adapter]:
+    """NVIDIA GPUs through NVML, plus AMD GPUs through AMD SMI in WSL (or DRM on native Linux),
+    Intel and ARM Mali GPUs through DRM, and Huawei Ascend NPUs through npu-smi."""
+    out = _nvml_adapters()
+    if is_wsl():
+        seen = {a.luid for a in out}
+        out += [a for a in _amdsmi_adapters() if a.luid not in seen]
+    else:
+        from . import drm
+
+        seen = {a.luid for a in out}
+        out += [a for a in drm.adapters(drm.cards()) if a.luid not in seen]
+        # Ascend NPUs (no DRM): dual-chip cards yield one adapter per chip.
+        from . import ascend
+
+        seen |= {a.luid for a in out}
+        out += [a for a in ascend.cached_chips_adapters() if a.luid not in seen]
+    return out
+
+
+def _amdsmi_adapters() -> list[Adapter]:
+    from .amdsmi import _bdf, _import_amdsmi, _read_vram_bytes, amdsmi_session, set_discovery_status
+    from .dxgi import VENDOR_AMD
+
+    set_discovery_status("")
+    if not os.path.exists("/dev/dxg"):
+        set_discovery_status("cannot access /dev/dxg; WSL GPU paravirtualization is unavailable")
+        return []
+    api = _import_amdsmi()
+    if api is None:
+        return []
+    out = []
+    try:
+        with amdsmi_session(api):
+            for h in api.amdsmi_get_processor_handles():
+                try:
+                    bdf = str(api.amdsmi_get_gpu_device_bdf(h))
+                except Exception as error:
+                    set_discovery_status(f"could not read a GPU's PCI address ({type(error).__name__}: {error})")
+                    continue
+                pci_addr = _bdf(bdf)
+                if pci_addr is None:
+                    set_discovery_status("reported an unsupported or ambiguous PCI address; that GPU was skipped")
+                    continue
+                try:
+                    asic = api.amdsmi_get_gpu_asic_info(h) or {}
+                    name = str(asic.get("market_name") or "AMD GPU")
+                except Exception:
+                    name = "AMD GPU"
+                total, _ = _read_vram_bytes(api, h, wsl=True)
+                out.append(Adapter(luid=pci_key(bdf), name=name, vendor_id=VENDOR_AMD, dedicated_vram=total or 0,
+                                   shared_system=0, software=False, pci_address=pci_addr))
+        unique = [a for a in out if sum(b.pci_address == a.pci_address for b in out) == 1]
+        if len(unique) != len(out):
+            set_discovery_status("reported duplicate PCI addresses; ambiguous GPUs were skipped")
+        out = unique
+        if not out:
+            set_discovery_status("found no usable WSL GPU; the installed stack may not support this GPU or driver")
+    except Exception as error:
+        set_discovery_status(f"WSL discovery failed ({type(error).__name__}: {error})")
+    return out
+
+
+def _nvml_adapters() -> list[Adapter]:
     if N is None:
         return []
     try:
@@ -154,8 +217,8 @@ def nvidia_holders() -> set[int]:
 
 
 def has_cuda(pid: int) -> bool:
-    """libcuda.so mapped: the process has (or is creating) a CUDA context. NVML-only tools (nvidia-smi,
-    nvtop, this monitor) open the same device files but never load libcuda, so they don't count."""
+    """libcuda.so mapped: a CUDA candidate, not proof of context ownership. NVML-only tools such as
+    nvidia-smi open the same device files but do not load libcuda, so they don't count."""
     try:
         with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as f:
             return any("/libcuda.so" in line for line in f)
@@ -165,19 +228,20 @@ def has_cuda(pid: int) -> bool:
 
 class PidMatcher:
     """Containers: NVML reports *host* PIDs, which mean nothing in the container's /proc. Both PID
-    namespaces number processes in creation order, so the container's CUDA processes are matched to
-    NVML's unresolved PIDs by order. A match is sure ("consistent") when a new NVML PID and a new local
-    CUDA process appear together (kept while both live) or the counts are equal; otherwise newest is
-    paired with newest as an "order" guess, and leftover NVML PIDs belong to processes outside
-    this container (other containers, the host's display server)."""
+    namespaces number processes in creation order, so the container's local candidates are matched to
+    NVML's unresolved PIDs by order. A new NVML PID and a new local candidate appearing together keeps
+    a stable pair while both live, but does not prove ownership: a device handle, mapped libcuda, and
+    correlated starts do not establish that the local process owns that NVML context. Matches remain
+    "order" guesses unless ownership is uniquely established or all viable matches give the same bytes.
+    Unmatched NVML PIDs also have unresolved local ownership."""
 
     def __init__(self) -> None:
-        self.pairs: dict[int, int] = {}  # host pid -> local pid, from start events
+        self.pairs: dict[int, int] = {}  # host pid -> stable local candidate pairing
         self.prev_host: set[int] | None = None
         self.prev_local: set[int] = set()
 
     def update(self, host: list[int], local: list[int]) -> tuple[dict[int, tuple[int, str]], list[int]]:
-        """Returns ({host pid: (local pid, confidence)}, host pids left outside)."""
+        """Returns ({host pid: (local pid, confidence)}, unmatched host pids)."""
         first = self.prev_host is None
         hs, ls = set(host), set(local)
         self.pairs = {h: l for h, l in self.pairs.items() if h in hs and l in ls}
@@ -187,12 +251,11 @@ class PidMatcher:
             if len(new_h) == len(new_l) == 1:
                 self.pairs[new_h[0]] = new_l[0]
         self.prev_host, self.prev_local = hs, ls
-        out = {h: (l, "consistent") for h, l in self.pairs.items()}
+        out = {h: (l, "order") for h, l in self.pairs.items()}
         rest_h = sorted((h for h in host if h not in self.pairs), reverse=True)  # newest first
         rest_l = sorted((p for p in local if p not in self.pairs.values()), reverse=True)
-        sure = len(rest_h) == len(rest_l)
         for h, l in zip(rest_h, rest_l):
-            out[h] = (l, "consistent" if sure else "order")
+            out[h] = (l, "order")
         return out, rest_h[len(rest_l):]
 
 
@@ -203,6 +266,18 @@ def _value(v) -> int | None:
     return int(v)
 
 
+def _is_not_found(error: Exception) -> bool:
+    """True only for NVML_ERROR_NOT_FOUND, which nvmlDeviceGetProcessUtilization raises when no process ran
+    since the timestamp. pynvml's NVMLError carries the NVML return code in .value."""
+    not_found = getattr(N, "NVML_ERROR_NOT_FOUND", None)
+    return not_found is not None and getattr(error, "value", None) == not_found
+
+
+def _engine_unavailable_reason(error: Exception) -> str:
+    return (f"NVML per-process utilization failed ({type(error).__name__}: {error}); "
+            "engine readings are unavailable for this sample.")
+
+
 class LinuxCounters:
     """Same interface as pdh.GpuCounters: sample() -> ({adapter key: {pid: ProcGpu}}, {adapter key: AdapterGpu})."""
 
@@ -211,56 +286,99 @@ class LinuxCounters:
         self.ok = False
         self._devices: list[tuple[int, object]] = []
         self._last_ts: dict[int, int] = {}
+        self.dxg_holders: set[int] = set()
+        self.process_status: dict[int, str] = {}
+        self.legacy_memory_keys: set[int] = set()
         self._matcher = PidMatcher()
-        # {adapter key: {host pid: ProcGpu}}: NVML processes in another PID namespace that couldn't be
-        # matched to a local process. Their PIDs must never be looked up in this /proc.
-        self.outside: dict[int, dict[int, ProcGpu]] = {}
+        # Measured NVML counters keyed by host PID; local ownership is unresolved.
+        # These PIDs must never be looked up in this /proc.
+        self.host_procs: dict[int, dict[int, ProcGpu]] = {}
+        # AMD (amdgpu) and Intel (i915/xe) GPUs: per-process VRAM/GTT and engine time from DRM
+        # fdinfo. Native Linux only;
+        # under WSL the GPU is /dev/dxg and no DRM driver is involved.
+        self.drm = None
+        if not self.wsl:
+            from .drm import DrmCounters
+
+            drm = DrmCounters()  # cheap: only lists cards; the Collector starts it if an AMD GPU is selected
+            self.drm = drm if drm.ok else None
+        # A Collector attaches an Ascend provider only when an Ascend chip is selected.
+        self.ascend = None
+        self._wsl_keys = [a.luid for a in _amdsmi_adapters()] if self.wsl else []
+        self._nvml_ok = False
         if N is None:
+            self.ok = bool(self._wsl_keys)
             return
         try:
             N.nvmlInit()
         except Exception:
+            self.ok = bool(self._wsl_keys)
             return
         self.ok = True
+        self._nvml_ok = True
         try:
             self._devices = _nvml_devices()
         except Exception:
             self._devices = []
 
     @staticmethod
-    def _processes(fn, h) -> list:
+    def _processes(fn, h) -> tuple[list, Exception | None]:
         try:
-            return list(fn(h))
-        except Exception:
-            return []
+            return list(fn(h)), None
+        except Exception as error:
+            return [], error
 
-    def _utilization(self, key: int, h) -> dict[int, object]:
-        """Latest utilization sample per PID since the previous call."""
+    def _utilization(self, key: int, h) -> tuple[dict[int, object], Exception | None]:
+        """Latest utilization sample per PID since the previous call, and the error if NVML could not answer.
+
+        NVML_ERROR_NOT_FOUND is the only error that means no process ran since the last sample: that is a
+        measured zero. Any other error leaves the engine load unknown, and the caller must not show it as 0."""
         try:
             samples = N.nvmlDeviceGetProcessUtilization(h, self._last_ts.get(key, 0))
-        except Exception:  # NVML_ERROR_NOT_FOUND when nothing ran since the last sample
-            return {}
+        except Exception as error:
+            return {}, (None if _is_not_found(error) else error)
         latest: dict[int, object] = {}
         for s in samples:
             if s.pid not in latest or s.timeStamp > latest[s.pid].timeStamp:
                 latest[s.pid] = s
         if latest:
             self._last_ts[key] = max(s.timeStamp for s in latest.values())
-        return latest
+        return latest, None
 
     def sample(self) -> tuple[dict[int, dict[int, ProcGpu]], dict[int, AdapterGpu]]:
         procs: dict[int, dict[int, ProcGpu]] = defaultdict(dict)
         adapters: dict[int, AdapterGpu] = defaultdict(AdapterGpu)
         self._compute_pids: set[int] = set()
+        self.dxg_holders = set()
+        self.process_status = {}
+        self.legacy_memory_keys = set()
         for key, h in self._devices:
+            memory = None
+            version = getattr(N, "nvmlMemory_v2", None)
+            if version is not None:
+                try:
+                    memory = N.nvmlDeviceGetMemoryInfo(h, version)
+                except Exception:
+                    pass  # Older drivers can reject the v2 query.
             try:
-                adapters[key].dedicated = float(N.nvmlDeviceGetMemoryInfo(h).used)
+                if memory is None:
+                    memory = N.nvmlDeviceGetMemoryInfo(h)
+                    self.legacy_memory_keys.add(key)
+                adapters[key].dedicated = float(memory.used)
             except Exception:
+                self.legacy_memory_keys.discard(key)
                 pass
             if self.wsl:
                 continue  # NVML per-process data is empty or keyed by Windows host PIDs here
-            compute = self._processes(N.nvmlDeviceGetComputeRunningProcesses, h)
-            graphics = self._processes(N.nvmlDeviceGetGraphicsRunningProcesses, h)
+            compute, compute_error = self._processes(N.nvmlDeviceGetComputeRunningProcesses, h)
+            graphics, graphics_error = self._processes(N.nvmlDeviceGetGraphicsRunningProcesses, h)
+            failures = [
+                f"{kind} process list failed ({type(error).__name__}: {error})"
+                for kind, error in (("compute", compute_error), ("graphics", graphics_error))
+                if error is not None
+            ]
+            if failures:
+                self.process_status[key] = "NVML " + "; ".join(failures) + "; attributed total is unknown."
             compute_pids = {p.pid for p in compute}
             self._compute_pids |= compute_pids
             per = procs[key]
@@ -269,10 +387,19 @@ class LinuxCounters:
                 used = _value(getattr(p, "usedGpuMemory", None))
                 if used is None:
                     g.attributed = False
-                else:
+                    g.available.discard("dedicated")
+                    g.dedicated = 0.0
+                elif g.attributed:
                     # A process in both lists reports the same allocation twice; don't double count.
                     g.dedicated = max(g.dedicated, float(used))
-            for pid, s in self._utilization(key, h).items():
+            utilization, utilization_error = self._utilization(key, h)
+            if utilization_error is not None:
+                reason = _engine_unavailable_reason(utilization_error)
+                for g in per.values():  # unknown, not 0: same shape as pdh.py for invalid engine counters
+                    g.engines.clear()
+                    g.available.discard("engine")
+                    g.engine_reason = reason
+            for pid, s in utilization.items():
                 if pid not in per:
                     continue  # utilization for a process NVML no longer lists (or another PID namespace)
                 g = per[pid]
@@ -281,26 +408,34 @@ class LinuxCounters:
                 g.engines["decode"] += float(s.decUtil)
         if not self.wsl:
             self._resolve_namespaces(procs)
-        if self.wsl and self._devices:
-            users = dxg_pids(exclude={os.getpid()})
+        if self.wsl and (self._devices or self._wsl_keys):
+            self.dxg_holders = dxg_pids()
+            users = self.dxg_holders - {os.getpid()}
             # WSL does not say which GPU a process uses; with one GPU (the common case) that's unambiguous.
-            for key, _ in self._devices:
+            keys = [key for key, _ in self._devices]
+            keys += [k for k in self._wsl_keys if k not in keys]
+            for key in keys:
                 for pid in users:
                     procs[key][pid] = ProcGpu(attributed=False)
+        if self.drm is not None:
+            drm_procs, drm_adapters = self.drm.sample()
+            procs.update(drm_procs)
+            adapters.update(drm_adapters)
+        if self.ascend is not None and self.ascend.ok:
+            asc_procs, asc_adapters = self.ascend.sample()
+            procs.update(asc_procs)
+            adapters.update(asc_adapters)
         return procs, adapters
 
     def _resolve_namespaces(self, procs: dict[int, dict[int, ProcGpu]]) -> None:
-        """Re-key NVML's PIDs to local ones. In the host PID namespace (bare metal, --pid=host) they already
-        are local, including other users' processes whose /proc/<pid>/fd this monitor can't read. In a
-        container's own namespace every NVML PID is a host PID, even one that happens to equal a local
-        PID, so all of them are matched by creation order with PidMatcher."""
-        self.outside = {}
+        """Keep measured host counters apart from guessed local owners. In the host PID namespace
+        (bare metal, --pid=host) NVML PIDs already are local, including other users' processes. In a
+        child namespace every NVML PID is a host PID, even one that happens to equal a local PID;
+        PidMatcher supplies only local display hints, not measured counters."""
+        self.host_procs = {}
         nv_pids = {pid for per in procs.values() for pid in per}
-        child = in_child_pid_namespace()
-        if child is None:  # unknown: PIDs that don't exist here can't be local
-            unresolved = sorted(pid for pid in nv_pids if not os.path.exists(f"/proc/{pid}"))
-        else:
-            unresolved = sorted(nv_pids) if child else []
+        # A coincidentally existing /proc PID cannot prove ownership if namespace detection failed.
+        unresolved = sorted(nv_pids) if in_child_pid_namespace() is not False else []
         if not unresolved:
             self._matcher.update([], [])
             return
@@ -311,21 +446,31 @@ class LinuxCounters:
         matched, _ = self._matcher.update(compute, local)
         unresolved = set(unresolved)
         for key, per in procs.items():
-            moved: dict[int, ProcGpu] = {}  # kept apart: a local PID may equal a host PID not yet moved
+            moved: dict[int, ProcGpu] = {}  # a local candidate PID may equal a host PID not yet removed
             for pid in [p for p in per if p in unresolved]:
                 g = per.pop(pid)
+                self.host_procs.setdefault(key, {})[pid] = g
+                if not g.attributed:
+                    g.dedicated = 0.0
+                    g.available.discard("dedicated")
                 if pid in matched:
                     lpid, confidence = matched[pid]
-                    g.inferred_by = confidence
-                    moved[lpid] = g
-                else:
-                    self.outside.setdefault(key, {})[pid] = g
+                    moved[lpid] = ProcGpu(
+                        attributed=False, inferred=g.shown_vram, inferred_by=confidence,
+                        available=set(),
+                        engine_reason="NVML engines are measured for a host PID; its local owner is unresolved.",
+                    )
             per.update(moved)
 
     def close(self) -> None:
-        if self.ok:
+        if self.drm is not None:
+            self.drm.close()
+        if self.ascend is not None:
+            self.ascend.close()
+        if self._nvml_ok:
             try:
                 N.nvmlShutdown()
             except Exception:
                 pass
-            self.ok = False
+            self._nvml_ok = False
+        self.ok = False

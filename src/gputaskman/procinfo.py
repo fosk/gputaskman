@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import os
 import re
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -12,7 +14,7 @@ from dataclasses import dataclass, field
 import psutil
 
 from .gguf import is_gguf, read_gguf
-from .stores import store_name
+from .stores import hf_weight_name, store_name
 
 # (tag, library patterns: Windows DLLs, Linux shared objects with the version suffix removed, and macOS
 # dylibs, see _lib_name). Order = display priority (most specific first).
@@ -42,6 +44,9 @@ AI_RUNTIMES = {"llama.cpp", "whisper.cpp", "ggml", "PyTorch", "MLX", "TensorRT",
 _RUNTIME_RX = [(tag, re.compile("|".join(fnmatch.translate(p) for p in pats))) for tag, pats in RUNTIMES]
 MODEL_EXTS = {".gguf", ".ggml", ".safetensors", ".onnx", ".pt", ".pth", ".bin", ".engine", ".plan", ".tflite", ".ckpt"}
 AMBIGUOUS_EXTS = {".bin", ".pt", ".pth", ".ckpt"}  # also used for caches/tiles, so require size or a model store
+SECRET_FLAGS = ("--api-key", "--api-key-file")
+PATH_ARG_TOKENS = 256
+PATH_ARG_CANDIDATES = 16
 _NOT_MODELS = {".dll", ".exe", ".sys", ".mui", ".ttf", ".ttc", ".otf", ".dat", ".db", ".nls", ".pak", ".mun"}
 BROWSERS = {"msedge.exe", "chrome.exe", "firefox.exe", "msedgewebview2.exe", "brave.exe", "opera.exe", "arc.exe", "vivaldi.exe",
             "chrome", "chromium", "chromium-browser", "firefox", "firefox-bin", "brave", "msedge", "opera", "vivaldi-bin",
@@ -67,8 +72,9 @@ LLM_NAMES = ("llama-", "llama.", "ollama", "lm studio", "lmstudio", "llmster", "
 # GGUF file kind -> process kind, in display priority order
 MODEL_KINDS = {"LLM": "LLM", "decision model": "decision", "embedding model": "embedding",
                "reranker": "embedding", "speech model": "speech"}
-AI_KINDS = {"LLM", "decision", "decision?", "embedding", "speech", "diffusion", "AI"}
+AI_KINDS = {"LLM", "decision", "decision?", "embedding", "speech", "diffusion", "AI", "AI+video"}
 _DECISION_NAME = re.compile(r"(?<![a-z0-9])(?:openjev|laya|julia-1|lev|kev)(?![a-z0-9])", re.I)
+_VLLM_WORKER = re.compile(r"VLLM::(?:EngineCore|Worker(?:_TP[0-9]+)?)")
 MiB = 1 << 20
 INSTALLED_TTL = 300.0
 _SKIP_DIRS = {"ebwebview", "cache", "code cache", "gpucache", "node_modules", "logs", "crashpad", "locales", "__pycache__"}
@@ -79,9 +85,9 @@ _installed: dict[str, tuple[float, list[MappedModel]]] = {}
 class MappedModel:
     path: str
     size: int
-    resident: int  # bytes of the file currently in this process's RAM working set
+    resident: int | None  # bytes of the file in this process's RAM working set; None when unobserved
     gguf: bool
-    sources: list[str] = field(default_factory=lambda: ["mapped"])  # mapped | cmdline | api | installed
+    sources: list[str] = field(default_factory=lambda: ["mapped"])  # mapped | cmdline | api | path-arg | installed
     store_name: str | None = None  # e.g. "qwen3:14b" from an Ollama manifest
     kind: str = ""  # GGUF kind: LLM, decision model, embedding model, ...
     kind_hint: str = ""  # name-based suggestion only; never changes loading evidence or GGUF math
@@ -95,11 +101,17 @@ class MappedModel:
             self.sources.append(source)
 
     @property
+    def has_model_evidence(self) -> bool:
+        return any(s in ("api", "mapped", "cmdline") for s in self.sources)
+
+    @property
     def evidence(self) -> str:
         s = set(self.sources)
         how = "+".join(x for x in ("api", "mapped", "cmdline") if x in s)
-        if len(s) >= 2 and s & {"api", "mapped"}:
+        if len(s & {"api", "mapped", "cmdline"}) >= 2 and s & {"api", "mapped"}:
             return f"confirmed ({how})"
+        if not how and "path-arg" in s:
+            return "path-arg (not proven loaded)"
         if not how and "installed" in s:
             return "installed, not proven loaded"
         return {"mapped": "in use (mapped)", "cmdline": "launch arg", "api": "reported (api)"}.get(how, how)
@@ -120,6 +132,7 @@ class ProcDetail:
     models: list[MappedModel] = field(default_factory=list)
     candidates: list[MappedModel] = field(default_factory=list)  # installed with the app, not proven loaded
     ports: list[int] = field(default_factory=list)
+    mlx_arg: str = ""  # mlx_lm/mlx_vlm --model with no mapped file: a launch argument, not a size or residency
     parents: list[int] | None = None  # parent PIDs, looked up once (each lookup enumerates all processes)
     access_denied: bool = False
     maps_time: float = 0.0  # when memory maps were last scanned
@@ -127,11 +140,68 @@ class ProcDetail:
 
     @property
     def is_ai(self) -> bool:
-        return bool(self.models) or any(r in AI_RUNTIMES for r in self.runtimes)
+        return self.has_model_evidence or any(r in AI_RUNTIMES for r in self.runtimes)
+
+    @property
+    def has_model_evidence(self) -> bool:
+        return any(m.has_model_evidence for m in self.models)
 
     @property
     def is_diffusion(self) -> bool:
         return _is_diffusion_cmdline(self.cmdline)
+
+    @property
+    def foundry_local(self) -> bool:
+        return self.name.lower() in ("foundrylocald.exe", "foundrylocald")
+
+    @property
+    def vllm_role(self) -> str:
+        """A process signature, not evidence that a model is resident in this process."""
+        if any(_VLLM_WORKER.fullmatch(s) for s in (self.name, *self.cmdline[:1])):
+            return "worker"
+        cmd = self.cmdline
+        names = [arg.replace("\\", "/").rsplit("/", 1)[-1] for arg in cmd[:2]]
+        if len(cmd) >= 2 and names[0] in ("vllm", "vllm.exe") and cmd[1] == "serve":
+            return "server"
+        if names and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", names[0]):
+            if len(cmd) >= 3 and names[1] in ("vllm", "vllm.exe") and cmd[2] == "serve":
+                return "server"
+            args = cmd[1:]
+            while args and args[0] in ("-u", "-B", "-E", "-s", "-S", "-I", "-O", "-OO"):
+                args = args[1:]
+            if args[:2] == ["-m", "vllm.entrypoints.openai.api_server"]:
+                return "server"
+        return ""
+
+    @property
+    def vllm_ambiguous(self) -> bool:
+        # Distributed/data-parallel layouts need an ownership graph, not just two ancestors.
+        # Explicit single-node values are allowed. A --config path belongs to another process and is
+        # never opened, so any layout it could hide stays ambiguous. Aliases: vllm/engine/arg_utils.py.
+        single = {"--data-parallel-size": "1", "-dp": "1", "--api-server-count": "1", "--nnodes": "1",
+                  "-n": "1", "--distributed-executor-backend": "mp", "--pipeline-parallel-size": "1",
+                  "-pp": "1"}
+        watched = ("--config", "--headless", "--node-rank", *(f for f in single if f.startswith("--")))
+        cmd = self.cmdline
+        for i, arg in enumerate(cmd):
+            flag, separator, value = arg.partition("=")
+            if flag.startswith("--"):
+                flag = flag.replace("_", "-")  # vLLM's parser accepts --data_parallel_size
+                if len(flag) > 2 and any(name != flag and name.startswith(flag) for name in watched):
+                    return True  # argparse accepts unambiguous prefixes such as --api-server
+            if (flag in ("--config", "--headless", "--node-rank")
+                    or (flag.startswith("--data-parallel") and flag != "--data-parallel-size")
+                    or (flag.startswith("-dp") and flag != "-dp")
+                    or (flag.startswith("-pp") and flag != "-pp")
+                    or (flag.startswith("-n") and flag != "-n")
+                    or flag.startswith("-r")):
+                return True
+            if flag in single:
+                if not separator:
+                    value = cmd[i + 1] if i + 1 < len(cmd) else ""
+                if value != single[flag]:
+                    return True
+        return False
 
 
 def _lib_name(base: str) -> str | None:
@@ -148,17 +218,201 @@ def _match_runtimes(dll_names: set[str]) -> list[str]:
     return [tag for tag, rx in _RUNTIME_RX if any(rx.match(d) for d in dll_names)]
 
 
-def _models_from_cmdline(cmd: list[str]) -> list[str]:
-    paths = []
+def file_key(path: str) -> tuple[int, int] | str:
+    """Identity of the file itself, so one model reached by two spellings (extended-length prefix, link,
+    case) is one model. Falls back to the normalized path when the file can't be read or has no file id."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.abspath(path))
+    return (st.st_dev, st.st_ino) if st.st_ino else os.path.normcase(os.path.abspath(path))
+
+
+def _model_flags(cmd: list[str]) -> set[str]:
     flags = {"-m", "--model", "--mmproj", "-md", "--model-draft", "--lora"}
     if _is_diffusion_cmdline(cmd):
         flags.update(("--diffusion-model", "--vae", "--llm"))
+    return flags
+
+
+def _process_cwd(pid: int | None) -> str:
+    """The target process's working directory, or "" when it is unknown or not absolute."""
+    if pid is None:
+        return ""
+    try:
+        cwd = psutil.Process(pid).cwd()
+    except (psutil.Error, OSError):
+        return ""
+    return cwd if cwd and os.path.isabs(cwd) else ""
+
+
+def target_path(pid: int | None, path: str) -> str | None:
+    """A path another process gave or reported, made absolute against that process's cwd.
+    None when it is relative and the cwd is unknown: the monitor's own cwd is never a fallback."""
+    if os.path.isabs(path):
+        return path
+    cwd = _process_cwd(pid)
+    joined = os.path.join(cwd, path) if cwd else ""
+    return joined if os.path.isabs(joined) else None
+
+
+_PY = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.I)
+_MLX_WEIGHT = re.compile(r"^model(?:-\d{1,5}-of-\d{1,5})?\.safetensors$", re.I)
+_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,96}/[A-Za-z0-9][A-Za-z0-9._-]{0,96}$")
+
+
+def _mlx_tool(name: str) -> bool:
+    base = os.path.basename(name).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base in ("mlx_lm", "mlx_vlm") or base.startswith(("mlx_lm.", "mlx_vlm."))
+
+
+def _mlx_command(cmd: list[str]) -> bool:
+    if not cmd:
+        return False
+    if _mlx_tool(cmd[0]):
+        return True
+    if not _PY.fullmatch(os.path.basename(cmd[0])):
+        return False
+    args, i = cmd[1:], 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-u", "-B", "-E", "-s", "-S", "-I", "-O", "-OO"):
+            i += 1
+            continue
+        if arg.startswith("-X") or arg.startswith("-W"):
+            i += 2 if arg in ("-X", "-W") and i + 1 < len(args) else 1
+            continue
+        break
+    if i < len(args) and args[i] == "-m" and i + 1 < len(args):
+        return _mlx_tool(args[i + 1])
+    return i < len(args) and _mlx_tool(args[i])
+
+
+def _mlx_model_arg(cmd: list[str]) -> str:
+    """The last --model value of an mlx_lm/mlx_vlm command. python -m is the module, not the model."""
+    if not _mlx_command(cmd):
+        return ""
+    found = ""
+    for i, token in enumerate(cmd):
+        key, sep, value = token.partition("=")
+        if key != "--model":
+            continue
+        val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else "")
+        if val and not val.startswith("-") and "\0" not in val and "://" not in val:
+            found = val
+    return found
+
+
+def _repo_id(value: str) -> bool:
+    return os.path.splitext(value)[1].lower() not in MODEL_EXTS and bool(_REPO_ID.fullmatch(value))
+
+
+def _launch_label(arg: str, directory: str | None) -> str:
+    if _repo_id(arg):
+        return arg
+    if directory:
+        return os.path.basename(os.path.normpath(directory)) or arg
+    return os.path.basename(os.path.normpath(arg)) or arg
+
+
+def _resolved_model_arg(arg: str, pid: int | None) -> tuple[str | None, bool]:
+    """(absolute path or None, whether the cwd was readable or the argument is absolute).
+    A relative repo id whose cwd cannot be read is not ruled out."""
+    if os.path.isabs(arg):
+        return arg, True
+    cwd = _process_cwd(pid)
+    if not cwd:
+        return None, False
+    joined = os.path.join(cwd, arg)
+    return (joined if os.path.isabs(joined) else None), True
+
+
+def _checked_local(path: str) -> tuple[str | None, str | None, bool]:
+    """(directory or None, file or None, ruled out). A permission error is not absence."""
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return None, None, True
+    except OSError as exc:
+        return (None, None, True) if exc.errno == errno.ENOTDIR else (None, None, False)
+    if stat.S_ISDIR(mode):
+        return path, None, True
+    if stat.S_ISREG(mode):
+        return None, path, True
+    return None, None, True
+
+
+def _direct_child(path: str, directory: str) -> bool:
+    """The file sits in the model directory itself. A parent folder of many models does not name them."""
+    try:
+        # realpath: macOS reports /private/var for a mapping made through /var.
+        return os.path.realpath(os.path.dirname(path)) == os.path.realpath(directory)
+    except (OSError, ValueError):
+        return False
+
+
+def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> str:
+    """Name mapped MLX weights. An unmatched --model value is a launch argument, with no byte size."""
+    arg = _mlx_model_arg(cmd)
+    if not runtime and not arg:
+        return ""
+    local, ruled_out = _resolved_model_arg(arg, pid) if arg else (None, True)
+    directory = named = None
+    if local:
+        directory, named, checked = _checked_local(local)
+        ruled_out = ruled_out and checked
+    named_key = file_key(named) if named else None
+    matched = named_key is not None and named_key in models
+    for model in models.values():
+        safetensors = model.path.lower().endswith(".safetensors")
+        if not safetensors and not model.store_name:
+            continue
+        if "mapped" not in model.sources and "cmdline" not in model.sources:
+            continue  # a path-arg stays informational and keeps whatever name it already has
+        inside = directory is not None and _direct_child(model.path, directory)
+        same_file = named_key is not None and file_key(model.path) == named_key
+        # A repo id matches a cache name only when the local path was checked and is neither a folder nor a file.
+        hit = bool(arg) and ((ruled_out and directory is None and named is None and model.store_name == arg)
+                             or inside or same_file)
+        if hit and "mapped" in model.sources:
+            model.add_source("cmdline")
+        if hit:
+            matched = True
+        weight = safetensors and bool(_MLX_WEIGHT.match(os.path.basename(model.path)))
+        if model.store_name or not (hit or ((runtime or arg) and weight)):
+            continue
+        parent = os.path.basename(os.path.dirname(model.path))
+        if directory and inside:
+            model.store_name = _launch_label(arg, directory)
+        elif weight and parent not in ("", ".", os.sep):
+            model.store_name = parent
+    return "" if matched or not arg else _launch_label(arg, directory)
+
+
+def _models_from_cmdline(cmd: list[str], pid: int | None = None) -> list[str]:
+    """Model paths given to known model flags. A relative path is resolved against the target's cwd
+    (looked up once, only when needed), never the monitor's; it is skipped when that cwd is unknown."""
+    paths = []
+    flags = _model_flags(cmd)
+    cwd, cwd_checked = "", False
     for i, arg in enumerate(cmd):
         val = None
         key, sep, value = arg.partition("=")
         if key in flags:
             val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else None)
-        if val and os.path.isfile(val):
+        if not val:
+            continue
+        if not os.path.isabs(val):
+            if not cwd_checked:
+                cwd, cwd_checked = _process_cwd(pid), True
+            if not cwd:
+                continue
+            val = os.path.join(cwd, val)
+            if not os.path.isabs(val):
+                continue  # e.g. a Windows drive-relative path on another drive
+        if os.path.isfile(val):
             paths.append(os.path.abspath(val))
     return paths
 
@@ -173,7 +427,74 @@ def _is_model_file(ext: str, size: int, gg: bool, store: str | None) -> bool:
     return size >= 4 * MiB
 
 
-def make_model(path: str, size: int, resident: int, gg: bool, source: str, store: str | None = None) -> MappedModel:
+def _models_from_path_args(d: ProcDetail) -> list[MappedModel]:
+    """Bounded file hints, not model selection: no model contents beyond GGUF magic."""
+    cmd = d.cmdline[1:PATH_ARG_TOKENS + 1]
+    flags = _model_flags(cmd)
+    found: list[MappedModel] = []
+    seen: set[str] = set()
+    cwd, cwd_checked = "", False
+    skip_next, hide_secret, positional = False, False, False
+    for arg in cmd:
+        if hide_secret:
+            hide_secret = False
+            continue
+        key, sep, value = arg.partition("=")
+        if key in SECRET_FLAGS:
+            hide_secret, skip_next = not sep, False
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        if not positional and arg == "--":
+            positional = True
+            continue
+        if not positional and key in flags:
+            skip_next = not sep
+            continue
+        if not positional and arg.startswith("-"):
+            if not sep:
+                continue
+            path = value
+        else:
+            path = arg
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in MODEL_EXTS or "\0" in path or "://" in path or _skip_path(path):
+            continue
+        spelling = os.path.normcase(path)
+        if spelling in seen:
+            continue
+        if len(seen) >= PATH_ARG_CANDIDATES:
+            break
+        seen.add(spelling)
+        if not os.path.isabs(path):
+            if not cwd_checked:
+                cwd, cwd_checked = _process_cwd(d.pid), True
+            if not cwd:
+                continue
+            path = os.path.join(cwd, path)
+            if not os.path.isabs(path):
+                continue  # e.g. a Windows drive-relative path on another drive
+        # Check normalized exclusions without rewriting symlink/.. traversal before stat/open.
+        if _skip_path(path) or _skip_path(os.path.normpath(path)):
+            continue
+        try:
+            info = os.stat(path)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            gg = ext == ".gguf" and is_gguf(path)
+            if ext == ".gguf" and not gg:
+                continue
+            store = store_name(path)
+            if _is_model_file(ext, info.st_size, gg, store):
+                found.append(MappedModel(path, info.st_size, None, gg, ["path-arg"], store))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def make_model(path: str, size: int, resident: int | None, gg: bool, source: str,
+               store: str | None = None) -> MappedModel:
     g = read_gguf(path) if gg else None
     kind = g.kind if g is not None and not g.error else ""
     store = store if store is not None else store_name(path)
@@ -264,9 +585,9 @@ def installed_models(exe: str, now: float | None = None) -> list[MappedModel]:
     for folder, group in by_dir.items():
         if len(group) == 1:  # one file: name it by the file
             path, size = group[0]
-            found.append(make_model(path, size, 0, path.lower().endswith(".gguf") and is_gguf(path), "installed"))
+            found.append(make_model(path, size, None, path.lower().endswith(".gguf") and is_gguf(path), "installed"))
         else:  # several files (encoder + decoder, shards): name it by the folder
-            found.append(make_model(folder, sum(s for _, s in group), 0, False, "installed", store_name(group[0][0])))
+            found.append(make_model(folder, sum(s for _, s in group), None, False, "installed", store_name(group[0][0])))
     found = sorted(found, key=lambda m: -m.size)[:6]
     _installed[key] = (now, found)
     return found
@@ -371,7 +692,7 @@ class ProcInspector:
             d.access_denied = True
             return
         dlls: set[str] = set()
-        models: dict[str, MappedModel] = {}
+        models: dict[tuple[int, int] | str, MappedModel] = {}
         for m in maps:
             path = m.path
             base = os.path.basename(path).lower()
@@ -391,21 +712,33 @@ class ProcInspector:
                 size = os.path.getsize(path)
             except OSError:
                 continue
+            weight_name = hf_weight_name(path)
+            if weight_name and size >= 4 * MiB:
+                models[file_key(path)] = make_model(path, size, m.rss, False, "mapped", weight_name)
+                continue
             gg = is_gguf(path) if (ext in (".gguf", "") or size > 64 * MiB) else False
             if not (gg or ext in MODEL_EXTS):
                 continue
             store = store_name(path)
             if _is_model_file(ext, size, gg, store):
-                models[path.lower()] = make_model(path, size, m.rss, gg, "mapped", store)
-        for path in _models_from_cmdline(d.cmdline):
-            if path.lower() in models:
-                models[path.lower()].add_source("cmdline")
+                models[file_key(path)] = make_model(path, size, m.rss, gg, "mapped", store)
+        for path in _models_from_cmdline(d.cmdline, d.pid):
+            key = file_key(path)
+            if key in models:
+                models[key].add_source("cmdline")
             else:
-                models[path.lower()] = make_model(path, os.path.getsize(path), 0, is_gguf(path), "cmdline")
+                models[key] = make_model(path, os.path.getsize(path), None, is_gguf(path), "cmdline")
+        for model in _models_from_path_args(d):
+            key = file_key(model.path)
+            if key in models:
+                models[key].add_source("path-arg")
+            else:
+                models[key] = model
         d.runtimes = _match_runtimes(dlls)
-        d.models = sorted(models.values(), key=lambda m: -m.size)
+        d.mlx_arg = _apply_mlx(models, d.cmdline, d.pid, "MLX" in d.runtimes)
+        d.models = sorted(models.values(), key=lambda m: (not m.has_model_evidence, -m.size))
         ai = any(r in AI_RUNTIMES for r in d.runtimes)
-        d.candidates = installed_models(d.exe) if ai and not d.models else []
+        d.candidates = installed_models(d.exe) if ai and not d.has_model_evidence else []
 
     def prune(self, live_pids: set[int]) -> None:
         for pid in list(self._cache):
@@ -430,17 +763,20 @@ def classify(d: ProcDetail, engines: dict[str, float]) -> str:
         return "system"
     if d.is_diffusion:
         return "diffusion"
-    kinds = {MODEL_KINDS[m.kind] for m in d.models if m.kind in MODEL_KINDS and not m.kind_hint}
+    kinds = {MODEL_KINDS[m.kind] for m in d.models
+             if m.has_model_evidence and m.kind in MODEL_KINDS and not m.kind_hint}
     for k in ("LLM", "decision", "embedding", "speech"):
         if k in kinds:
             return k
-    if any(m.kind_hint == "decision model" for m in d.models):
+    if any(m.has_model_evidence and m.kind_hint == "decision model" for m in d.models):
         return "decision?"
-    if "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
+    if d.vllm_role or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
         return "LLM"
-    video = engines.get("decode", 0) + engines.get("encode", 0) > 1
-    if d.is_ai and not video:
+    if d.foundry_local:
         return "AI"
+    video = engines.get("decode", 0) + engines.get("encode", 0) + engines.get("video", 0) > 1
+    if d.is_ai:
+        return "AI+video" if video else "AI"
     if n in BROWSERS:
         return "browser"
     if video or "NVENC" in d.runtimes:

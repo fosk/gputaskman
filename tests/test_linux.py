@@ -1,25 +1,53 @@
 from __future__ import annotations
 
+import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gputaskman import linux
-from gputaskman.collector import ProcRow, Snapshot, select_nv_device
+from gputaskman.collector import Collector, ProcRow, Snapshot, select_nv_device
 from gputaskman.dxgi import Adapter
 from gputaskman.nvml import NvDevice
 from gputaskman.gguf import GgufInfo
-from gputaskman.llm import LlmView, build_view
+from gputaskman.llm import LlmView, ServerProber, build_view
 from gputaskman.pdh import ProcGpu
-from gputaskman.procinfo import ProcDetail, _lib_name, _match_runtimes, classify
+from gputaskman.procinfo import MappedModel, ProcDetail, _lib_name, _match_runtimes, classify
 from gputaskman.report import to_dict, to_text
 
 GiB = 1 << 30
+_no_drm = patch("gputaskman.drm.cards", return_value=[])  # keep the test machine's real AMD GPUs out of NVML tests
+_no_ascend = patch("gputaskman.ascend.probe", return_value=[])  # and its real Ascend NPUs out too
+_no_amdsmi = patch("gputaskman.linux._amdsmi_adapters", return_value=[])  # and its WSL AMD GPUs out too
+
+
+def setUpModule() -> None:
+    _no_drm.start()
+    _no_ascend.start()
+    _no_amdsmi.start()
+
+
+def tearDownModule() -> None:
+    _no_drm.stop()
+    _no_ascend.stop()
+    _no_amdsmi.stop()
+
 NOT_AVAILABLE = (1 << 64) - 1  # NVML_VALUE_NOT_AVAILABLE as an unsigned long long
 
 
 class FakeNvml:
     """Just enough of pynvml for LinuxCounters: one GPU, scripted process lists and utilization samples."""
+
+    nvmlMemory_v2 = object()
+
+    NVML_ERROR_NOT_SUPPORTED = 3
+    NVML_ERROR_NO_PERMISSION = 4
+    NVML_ERROR_NOT_FOUND = 6
+
+    class NVMLError(Exception):
+        def __init__(self, value):
+            super().__init__(f"NVML error {value}")
+            self.value = value
 
     def __init__(self, compute=(), graphics=(), samples=(), used=4 * GiB):
         self.compute, self.graphics, self.samples, self.used = list(compute), list(graphics), list(samples), used
@@ -43,7 +71,7 @@ class FakeNvml:
     def nvmlDeviceGetName(self, h):
         return "NVIDIA GeForce RTX 3090 Ti"
 
-    def nvmlDeviceGetMemoryInfo(self, h):
+    def nvmlDeviceGetMemoryInfo(self, h, version=None):
         return SimpleNamespace(total=24 * GiB, used=self.used)
 
     def nvmlDeviceGetComputeRunningProcesses(self, h):
@@ -123,6 +151,71 @@ class LinuxCountersTests(unittest.TestCase):
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=wsl):
             return linux.LinuxCounters()
 
+    def collect(self, fake, *, wsl=False, telemetry=True):
+        collector = Collector.__new__(Collector)
+        collector.adapter = Adapter(KEY, "NVIDIA GeForce RTX 3090 Ti", 0x10DE, 24 * GiB, 0, False)
+        collector.adapters = [collector.adapter]
+        collector.gpu_index, collector.scan_budget, collector.host, collector.host_status = 0, None, None, ""
+        collector.counters = self.counters(fake, wsl=wsl)
+        collector.nvml = Mock(ok=telemetry, driver="", cuda_version="")
+        collector.nvml.sample.return_value = [
+            NvDevice(index=0, pci_bus="00000000:01:00.0", mem_total=24 * GiB, mem_used=fake.used)
+        ]
+        collector.drm_card = collector.ascend_chip = collector.ascend = None
+        collector.inspector = Mock()
+        collector.inspector.get.side_effect = lambda pid: ProcDetail(pid, "gpu-client")
+        collector.inspector.needs_scan.return_value = False
+        collector.prober = Mock()
+        with patch.object(linux, "N", fake), patch.object(linux, "dxg_pids", return_value=set()), \
+                patch("gputaskman.collector.BACKEND", "wsl" if wsl else "nvml"), \
+                patch("gputaskman.collector.sys.platform", "linux"):
+            return collector.sample()
+
+    def test_device_memory_uses_v2_for_native_linux_and_wsl(self):
+        used, reserved = 250945536, 242221056
+        fake = FakeNvml(used=used)
+        fake.nvmlMemory_v2 = object()
+        fake.nvmlDeviceGetMemoryInfo = Mock(side_effect=lambda h, version=None: SimpleNamespace(
+            total=24 * GiB, used=used if version is not None else used + reserved, reserved=reserved))
+        for wsl in (False, True):
+            with self.subTest(wsl=wsl):
+                data = to_dict(self.collect(fake, wsl=wsl))
+                self.assertEqual(data["vram_used"], used)
+                self.assertEqual(data["device"]["mem_used"], used)
+                self.assertIsNone(data["counter_status"])
+                self.assertEqual(fake.nvmlDeviceGetMemoryInfo.call_args.args, ("h0", fake.nvmlMemory_v2))
+
+    def test_legacy_device_memory_is_reported_and_failure_is_unknown(self):
+        fake = FakeNvml(used=493166592)
+        fake.nvmlMemory_v2 = object()
+        fake.nvmlDeviceGetMemoryInfo = Mock(side_effect=[
+            RuntimeError("v2 unavailable"), SimpleNamespace(used=fake.used),
+        ])
+        data = to_dict(self.collect(fake, wsl=True))
+        self.assertEqual(data["vram_used"], fake.used)
+        self.assertIn("legacy", data["counter_status"])
+        self.assertIn("reserved", data["counter_status"])
+
+        fake.nvmlDeviceGetMemoryInfo = Mock(side_effect=RuntimeError("memory unavailable"))
+        data = to_dict(self.collect(fake, wsl=True, telemetry=False))
+        self.assertIsNone(data["vram_used"])
+        self.assertIsNone(data["counter_status"])
+
+    def test_legacy_memory_fallback_clears_after_v2_recovers(self):
+        fake = FakeNvml()
+        fake.nvmlDeviceGetMemoryInfo = Mock(side_effect=[
+            RuntimeError("v2 unavailable"), SimpleNamespace(used=5 * GiB),
+            SimpleNamespace(used=4 * GiB),
+        ])
+        counters = self.counters(fake, wsl=True)
+        with patch.object(linux, "N", fake), patch.object(linux, "dxg_pids", return_value=set()):
+            _, legacy = counters.sample()
+            self.assertEqual(legacy[KEY].dedicated, 5 * GiB)
+            self.assertIn(KEY, counters.legacy_memory_keys)
+            _, current = counters.sample()
+            self.assertEqual(current[KEY].dedicated, 4 * GiB)
+            self.assertNotIn(KEY, counters.legacy_memory_keys)
+
     def test_native_linux_attributes_vram_and_engines_per_pid(self):
         fake = FakeNvml(compute=[proc(100, 3 * GiB), proc(200, 1 * GiB)],
                         graphics=[proc(200, 1 * GiB), proc(300, 256 << 20)],
@@ -141,13 +234,139 @@ class LinuxCountersTests(unittest.TestCase):
         self.assertTrue(all(g.attributed for g in per.values()))
         self.assertEqual(fake.util_calls, [0, 9])  # next poll asks only for newer samples
 
+    def test_collector_keeps_hidden_vram_unknown_and_engine_load_measured(self):
+        fake = FakeNvml(compute=[proc(100, NOT_AVAILABLE), proc(101, 2 * GiB)],
+                        samples=[sample(100, 47, enc=3, dec=5)])
+        snap = self.collect(fake)
+        data = to_dict(snap)
+        rows = {row["pid"]: row for row in data["processes"]}
+
+        self.assertIsNone(snap.attributed)
+        self.assertEqual(snap.vram_used, 4 * GiB)
+        self.assertIsNone(data["attributed"])
+        self.assertEqual(rows[101]["vram_bytes"], 2 * GiB)
+        self.assertIsNone(rows[100]["vram_bytes"])
+        self.assertFalse(rows[100]["vram_attributed"])
+        self.assertEqual(rows[100]["engines"], {"compute": 47, "encode": 3, "decode": 5})
+
+    def test_collector_preserves_measured_zero_process_memory(self):
+        fake = FakeNvml(compute=[proc(100, 0)], samples=[sample(100, 3)])
+        snap = self.collect(fake)
+        data = to_dict(snap)
+
+        self.assertEqual(snap.attributed, 0)
+        self.assertEqual(data["attributed"], 0)
+        self.assertEqual(data["processes"][0]["vram_bytes"], 0)
+        self.assertEqual(data["processes"][0]["gpu_pct"], 3)
+
     def test_hidden_per_process_memory_is_unknown_not_zero(self):
         fake = FakeNvml(compute=[proc(100, NOT_AVAILABLE), proc(101, None)])
+        data = self.report(fake)
+        self.assertIsNone(data["attributed"])
+        self.assertEqual(data["vram_used"], 4 * GiB)
+        for row in data["processes"]:
+            self.assertFalse(row["vram_attributed"])
+            self.assertIsNone(row["vram_bytes"])
+
+    def test_conflicting_nvml_process_lists_do_not_supply_measured_vram(self):
+        for compute_memory, graphics_memory in ((2 * GiB, NOT_AVAILABLE), (NOT_AVAILABLE, 2 * GiB)):
+            with self.subTest(compute_memory=compute_memory, graphics_memory=graphics_memory):
+                fake = FakeNvml(compute=[proc(100, compute_memory)],
+                                graphics=[proc(100, graphics_memory), proc(300, GiB)],
+                                samples=[sample(100, 47, enc=3, dec=5)])
+                data = self.report(fake)
+                self.assertIsNone(data["attributed"])
+                hidden, measured = data["processes"]
+                self.assertIsNone(hidden["vram_bytes"])
+                self.assertEqual(hidden["engines"], {"compute": 47, "encode": 3, "decode": 5})
+                self.assertEqual(measured["vram_bytes"], GiB)
+
+    def test_measured_nvml_zero_counts_as_zero(self):
+        data = self.report(FakeNvml(compute=[proc(100, 0)], graphics=[proc(100, 0)]))
+        self.assertEqual(data["attributed"], 0)
+        self.assertEqual(data["processes"][0]["vram_bytes"], 0)
+
+    def report(self, fake):
         c = self.counters(fake, wsl=False)
         with patch.object(linux, "N", fake):
-            procs, _ = c.sample()
-        self.assertFalse(procs[KEY][100].attributed)
-        self.assertFalse(procs[KEY][101].attributed)
+            procs, adapters = c.sample()
+        rows = [ProcRow(pid, "gpu-client", "app", g, ProcDetail(pid, "gpu-client")) for pid, g in procs[KEY].items()]
+        return to_dict(Snapshot(taken=1, adapter=None, adapters=[], nv=None, driver="", cuda="",
+                                vram_total=24 * GiB, vram_used=int(adapters[KEY].dedicated), shared_used=None,
+                                backend="nvml", procs=rows))
+
+    def test_nvml_process_list_failure_makes_total_unknown_and_recovers(self):
+        fake = FakeNvml(graphics=[proc(300, GiB)])
+        fake.nvmlDeviceGetComputeRunningProcesses = Mock(side_effect=RuntimeError("permission denied"))
+        counters = self.counters(fake, wsl=False)
+        collector = Collector.__new__(Collector)
+        collector.adapter, collector.adapters = None, []
+        collector.counters = counters
+        collector.nvml = SimpleNamespace(ok=False)
+        collector.drm_card = collector.ascend_chip = collector.ascend = None
+        collector.gpu_index, collector.scan_budget = 0, None
+        collector.host = None
+        collector.host_status = ""
+        collector._mac_driver = ""
+        collector.inspector = Mock()
+        collector.inspector.get.return_value = ProcDetail(300, "python3")
+        collector.prober = Mock()
+
+        with patch.object(linux, "N", fake), patch("gputaskman.collector.BACKEND", "nvml"):
+            failed = collector.sample()
+            fake.nvmlDeviceGetComputeRunningProcesses = lambda _handle: []
+            fake.graphics = []
+            fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(fake.NVML_ERROR_NOT_FOUND))
+            recovered = collector.sample()
+
+        self.assertIsNone(failed.attributed)
+        self.assertIn("compute process list", failed.counter_status)
+        self.assertIn("permission denied", failed.counter_status)
+        self.assertEqual(failed.procs[0].gpu.dedicated, GiB)
+        self.assertEqual(recovered.attributed, 0)
+        self.assertEqual(recovered.counter_status, "")
+
+        fake.nvmlDeviceGetComputeRunningProcesses = Mock(side_effect=RuntimeError("compute unavailable"))
+        fake.nvmlDeviceGetGraphicsRunningProcesses = Mock(side_effect=RuntimeError("graphics unavailable"))
+        with patch.object(linux, "N", fake), patch("gputaskman.collector.BACKEND", "nvml"):
+            both_failed = collector.sample()
+        self.assertIsNone(both_failed.attributed)
+        self.assertIn("compute process list", both_failed.counter_status)
+        self.assertIn("graphics process list", both_failed.counter_status)
+
+    def test_only_not_found_means_no_engine_activity(self):
+        fake = FakeNvml(compute=[proc(100, GiB)], graphics=[proc(300, GiB)])
+        c = self.counters(fake, wsl=False)
+        with patch.object(linux, "N", fake):
+            fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(fake.NVML_ERROR_NOT_FOUND))
+            quiet, _ = c.sample()
+            for g in quiet[KEY].values():  # nothing ran since the last sample: a measured zero
+                self.assertIn("engine", g.available)
+                self.assertEqual((g.gpu_pct, g.engine_reason), (0.0, ""))
+            for code in (fake.NVML_ERROR_NOT_SUPPORTED, fake.NVML_ERROR_NO_PERMISSION):
+                with self.subTest(code=code):
+                    fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(code))
+                    failed, _ = c.sample()
+                    self.assertEqual(set(failed[KEY]), {100, 300})
+                    for g in failed[KEY].values():  # unknown, not zero; memory is independent of engines
+                        self.assertNotIn("engine", g.available)
+                        self.assertFalse(g.engines)
+                        self.assertIn("NVMLError", g.engine_reason)
+                        self.assertEqual(g.dedicated, GiB)
+            fake.nvmlDeviceGetProcessUtilization = lambda h, since: [sample(100, 40, ts=3)]
+            recovered, _ = c.sample()
+            self.assertIn("engine", recovered[KEY][100].available)
+            self.assertEqual(recovered[KEY][100].engines["compute"], 40)
+            self.assertEqual(recovered[KEY][100].engine_reason, "")
+
+    def test_failed_utilization_is_n_a_in_the_report_not_zero(self):
+        fake = FakeNvml(compute=[proc(100, GiB)])
+        fake.nvmlDeviceGetProcessUtilization = Mock(side_effect=fake.NVMLError(fake.NVML_ERROR_NO_PERMISSION))
+        data = to_dict(self.collect(fake))
+        row = {p["pid"]: p for p in data["processes"]}[100]
+        self.assertIsNone(row["gpu_pct"])
+        self.assertIn("NVMLError", row["engine_unavailable_reason"])
+        self.assertEqual(row["vram_bytes"], GiB)
 
     def test_utilization_for_unlisted_pids_is_ignored(self):
         fake = FakeNvml(compute=[proc(100, GiB)], samples=[sample(555, 50)])
@@ -166,6 +385,23 @@ class LinuxCountersTests(unittest.TestCase):
         self.assertEqual(set(procs[KEY]), {4242})
         self.assertFalse(procs[KEY][4242].attributed)
         self.assertEqual(fake.util_calls, [])
+
+    def test_wsl_amd_collects_dxg_pids_without_nvml(self):
+        amd = Adapter(0x3000, "AMD Radeon RX 7900 XTX", 0x1002, 24 * GiB, 0, False, (3, 0, 0))
+        with patch.object(linux, "N", None), patch.object(linux, "is_wsl", return_value=True), \
+                patch.object(linux, "_amdsmi_adapters", return_value=[amd]):
+            self.assertEqual(linux.enumerate_adapters(), [amd])
+            c = linux.LinuxCounters()
+        self.assertTrue(c.ok)
+        for own_context in (True, False):
+            holders = {6020, 229213} | ({os.getpid()} if own_context else set())
+            with self.subTest(own_context=own_context), \
+                    patch.object(linux, "dxg_pids", return_value=holders) as scan:
+                procs, _ = c.sample()
+                scan.assert_called_once_with()
+                self.assertEqual(c.dxg_holders, holders)
+                self.assertEqual(set(procs[0x3000]), {6020, 229213})
+                self.assertTrue(all(not g.attributed for g in procs[0x3000].values()))
 
     def test_adapters_come_from_nvml(self):
         with patch.object(linux, "N", FakeNvml()):
@@ -197,7 +433,7 @@ class LinuxCountersTests(unittest.TestCase):
             procs, _ = c.sample()
         self.assertEqual((procs[KEY][6000].dedicated, procs[KEY][6000].inferred_by), (20 * GiB, ""))
         self.assertNotIn(100, procs[KEY])
-        self.assertEqual(c.outside, {})
+        self.assertEqual(c.host_procs, {})
 
 
 class ContainerTests(unittest.TestCase):
@@ -212,6 +448,32 @@ class ContainerTests(unittest.TestCase):
 
     child = True
 
+    def snapshot(self, fake, detail=None, *, prober=None):
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            counters = linux.LinuxCounters()
+        c = Collector.__new__(Collector)
+        c.adapter, c.adapters = Adapter(KEY, "NVIDIA", 0x10DE, 24 * GiB, 0, False), []
+        c.counters = counters
+        c.nvml = SimpleNamespace(ok=False)
+        c.drm_card = c.ascend_chip = c.ascend = None
+        c.gpu_index, c.scan_budget = 0, None
+        c.host, c.host_status, c._mac_driver = None, "", ""
+        c.inspector = Mock()
+        c.inspector.get.return_value = detail or ProcDetail(547, "python3")
+        c.inspector.needs_scan.return_value = False
+        c.inspector.exclusive_ports.return_value = c.inspector.get.return_value.ports
+        c.prober = prober if prober is not None else Mock()
+        if prober is None:
+            c.prober.get.return_value = c.prober.locked_port.return_value = None
+        c._parent_ports = Mock(return_value=[])
+        with patch.object(linux, "N", fake), patch.object(linux, "nvidia_holders", return_value={547}), \
+                patch.object(linux, "has_cuda", return_value=True), \
+                patch.object(linux, "in_child_pid_namespace", return_value=self.child), \
+                patch("gputaskman.collector.BACKEND", "nvml"):
+            snap = c.sample()
+        c.inspector.get.assert_called_once_with(547)  # never inspect a host PID locally
+        return snap
+
     def test_host_pids_are_matched_to_container_pids_by_creation_order(self):
         fake = FakeNvml(compute=[proc(2029701, GiB), proc(2029747, 2 * GiB)],
                         graphics=[proc(1145, 58 << 20), proc(1360, 21 << 20)],
@@ -220,21 +482,215 @@ class ContainerTests(unittest.TestCase):
             c = linux.LinuxCounters()
         # 564 is an NVML-only tool (nvidia-smi, this monitor): it holds the devices but has no CUDA context
         per = self.sample(c, fake, holders={547, 563, 564}, cuda={547, 563})
-        self.assertEqual({pid: (g.dedicated, g.inferred_by) for pid, g in per.items()},
-                         {547: (GiB, "consistent"), 563: (2 * GiB, "consistent")})
-        self.assertEqual(per[563].engines["compute"], 95)  # utilization follows the match
-        self.assertEqual(set(c.outside[KEY]), {1145, 1360})  # never looked up in the container's /proc
+        self.assertEqual({pid: (g.inferred, g.inferred_by) for pid, g in per.items()},
+                         {547: (GiB, "order"), 563: (2 * GiB, "order")})
+        self.assertEqual(per[563].engines, {})  # no measured local engine owner
+        self.assertEqual(c.host_procs[KEY][2029747].engines["compute"], 95)
+        self.assertEqual(set(c.host_procs[KEY]), {1145, 1360, 2029701, 2029747})
 
-    def test_extra_outside_compute_is_a_guess_until_a_start_event(self):
+    def test_equal_counts_do_not_prove_context_ownership(self):
+        # A local libcuda user can hold a device without a context; the sole NVML PID may be another container.
+        fake = FakeNvml(compute=[proc(9000, 3 * GiB)])
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            c = linux.LinuxCounters()
+        per = self.sample(c, fake, holders={547}, cuda={547})
+        self.assertEqual((per[547].inferred, per[547].inferred_by), (3 * GiB, "order"))
+        self.assertEqual(set(c.host_procs[KEY]), {9000})
+        row = ProcRow(547, "python3", "AI", per[547], ProcDetail(547, "python3"))
+        snap = Snapshot(taken=1, adapter=None, adapters=[], nv=None, driver="", cuda="", vram_total=8 * GiB,
+                        vram_used=3 * GiB, shared_used=None, backend="nvml", procs=[row])
+        self.assertIn("Container process/NVML start correlation only keeps a pair stable",
+                      to_text(snap))
+
+    def test_simultaneous_starts_keep_a_stable_pair_without_proving_ownership(self):
+        matcher = linux.PidMatcher()
+        self.assertEqual(matcher.update([], []), ({}, []))
+        self.assertEqual(matcher.update([9000], [547]), ({9000: (547, "order")}, []))
+        self.assertEqual(matcher.update([9000, 9001], [547, 600]),
+                         ({9000: (547, "order"), 9001: (600, "order")}, []))
+
+    def test_foreign_context_stays_measured_only_under_its_host_pid(self):
+        from gputaskman.summary import summarize
+
+        fake = FakeNvml(compute=[proc(9000, 3 * GiB)], samples=[sample(9000, 75)])
+        snap = self.snapshot(fake)
+        data = to_dict(snap)
+        local, host = data["processes"]
+        self.assertEqual((local["pid"], local["vram_attributed"], local["vram_bytes"]), (547, False, None))
+        self.assertEqual((local["vram_inferred_bytes"], local["vram_inferred_by"]), (3 * GiB, "order"))
+        self.assertIsNone(local["gpu_pct"])
+        self.assertIsNone(local["engines"])
+        self.assertIn("local owner is unresolved", local["engine_unavailable_reason"])
+        self.assertEqual((host["pid"], host["host"], host["vram_bytes"], host["gpu_pct"]),
+                         (9000, "nvml", 3 * GiB, 75))
+        self.assertEqual(data["attributed"], 3 * GiB)  # not counted again for the local guess
+        self.assertEqual(snap.procs[1].pid_label, "H:9000")
+        text = to_text(snap)
+        self.assertIn("3.00 GB?", text)
+        self.assertIn("local owner is unresolved", text)
+        self.assertNotIn("Windows GPU engine utilization counters", text)
+        self.assertNotIn("outside this container", text)
+        peaks = {p["host"]: p for p in summarize([data])["runs"][0]["processes"]}
+        self.assertIsNone(peaks[None]["peak_vram_bytes"])
+        self.assertIsNone(peaks[None]["peak_gpu_pct"])
+        self.assertEqual(peaks["nvml"]["peak_vram_bytes"], 3 * GiB)
+
+    def test_unproven_bytes_do_not_constrain_model_breakdown(self):
+        d = ProcDetail(547, "llama-server", cmdline=["llama-server", "-c", "4096"],
+                       models=[MappedModel("/m/x.gguf", 8 * GiB, None, True)])
+        model = GgufInfo(path="/m/x.gguf", file_size=8 * GiB, version=3, tensor_bytes=8 * GiB,
+                         metadata={"general.architecture": "llama", "llama.block_count": 32,
+                                   "llama.context_length": 4096, "llama.attention.head_count": 32,
+                                   "llama.embedding_length": 4096})
+        for memory in (3 * GiB, 12 * GiB, None):
+            with self.subTest(memory=memory), \
+                    patch("gputaskman.llm.read_gguf", return_value=model), \
+                    patch("gputaskman.collector.build_view", wraps=build_view) as build:
+                snap = self.snapshot(FakeNvml(compute=[proc(9000, memory)],
+                                             samples=[sample(9000, 75)]), detail=d)
+                view = snap.procs[0].llm
+                self.assertIsNotNone(view)
+                build.assert_called_once()
+                self.assertEqual(build.call_args.args[1:3], (0, 0))
+                self.assertFalse(build.call_args.kwargs["attributed"])
+                self.assertEqual(view.models, [model])
+                self.assertEqual(view.files[0].sources, ["mapped"])
+                self.assertEqual([(s.kind, s.bytes) for s in view.segments],
+                                 [("weights", 8 * GiB), ("kv", 2 * GiB)])
+                self.assertTrue(all(not s.exact for s in view.segments))
+                self.assertTrue(any("VRAM total is unknown" in n for n in view.notes))
+                self.assertIn("evidence: in use (mapped)", to_text(snap))
+                local, host = to_dict(snap)["processes"]
+                self.assertFalse(local["vram_attributed"])
+                self.assertIsNone(local["vram_bytes"])
+                self.assertIsNone(local["engines"])
+                self.assertEqual(local["vram_inferred_bytes"], memory)
+                self.assertEqual(host["vram_bytes"], memory)
+                self.assertEqual(snap.procs[0].gpu.available, set())
+                self.assertEqual(snap.attributed, memory)
+
+    def test_recognized_runtime_probes_own_listener_without_model_files(self):
+        base = "http://127.0.0.1:8080"
+        responses = {
+            base + "/props": {"default_generation_settings": {"n_ctx": 4096}},
+            base + "/v1/models": {"data": [{"id": "api-only-model"}]},
+            base + "/slots": [],
+            base + "/metrics": None,
+        }
+        for name, runtimes in (("llama-server", []), ("python3", ["llama.cpp"])):
+            for memory in (3 * GiB, None):
+                with self.subTest(name=name, memory=memory), \
+                        patch("gputaskman.llm._get", side_effect=lambda url, **kw: responses[url]) as get, \
+                        patch("gputaskman.collector.build_view", wraps=build_view) as build:
+                    d = ProcDetail(547, name, runtimes=runtimes, ports=[8080])
+                    snap = self.snapshot(FakeNvml(compute=[proc(9000, memory)],
+                                                 samples=[sample(9000, 75)]), d, prober=ServerProber())
+                    self.assertEqual({call.args[0] for call in get.call_args_list}, set(responses))
+                    self.assertEqual(get.call_count, 4)
+                    self.assertEqual(build.call_args.args[1:3], (0, 0))
+                    self.assertFalse(build.call_args.kwargs["attributed"])
+                    local, host = to_dict(snap)["processes"]
+                    self.assertEqual(local["kind"], "LLM")
+                    self.assertEqual(local["llm"]["server"]["models"][0]["name"], "api-only-model")
+                    self.assertEqual(local["llm"]["server_source"], "process")
+                    self.assertEqual(local["llm"]["segments"], [])
+                    self.assertTrue(any("VRAM total is unknown" in n for n in local["llm"]["notes"]))
+                    self.assertFalse(local["vram_attributed"])
+                    self.assertIsNone(local["vram_bytes"])
+                    self.assertEqual(local["vram_inferred_bytes"], memory)
+                    self.assertIsNone(local["engines"])
+                    self.assertEqual(snap.procs[0].gpu.available, set())
+                    self.assertEqual((host["vram_bytes"], host["gpu_pct"]), (memory, 75))
+                    self.assertEqual(snap.attributed, memory)
+
+    def test_llama_server_with_sleep_idle_is_never_sent_slots(self):
+        base = "http://127.0.0.1:8080"
+        responses = {
+            base + "/props": {"default_generation_settings": {"n_ctx": 4096}, "is_sleeping": False,
+                              "build_info": "b12633-abc"},
+            base + "/v1/models": {"data": [{"id": "api-only-model"}]},
+            base + "/metrics": "llamacpp:requests_processing 0\n",
+        }
+        with patch("gputaskman.llm._get", side_effect=lambda url, **kw: responses[url]) as get:
+            d = ProcDetail(547, "llama-server", ports=[8080],
+                           cmdline=["llama-server", "-m", "x.gguf", "--sleep-idle-seconds", "300"])
+            snap = self.snapshot(FakeNvml(compute=[proc(9000, 3 * GiB)]), d, prober=ServerProber())
+        self.assertEqual({call.args[0] for call in get.call_args_list}, set(responses))
+        server = to_dict(snap)["processes"][0]["llm"]["server"]
+        self.assertEqual((server["sleeping"], server["requests_running"], server["slots_busy"]), (False, 0, None))
+
+    def test_generic_process_with_only_model_hints_is_not_classified_or_probed(self):
+        for sources in ([], ["path-arg"], ["installed"]):
+            with self.subTest(sources=sources), patch("gputaskman.collector.build_view") as build, \
+                    patch("gputaskman.llm._get") as get, patch("gputaskman.llm.read_gguf") as read:
+                d = ProcDetail(547, "python3", runtimes=["CUDA"], ports=[8080],
+                               models=[MappedModel("/m/x.gguf", GiB, None, True, sources=sources, kind="LLM")])
+                snap = self.snapshot(FakeNvml(compute=[proc(9000, 3 * GiB)]), d, prober=ServerProber())
+                self.assertEqual(snap.procs[0].kind, "compute")
+                self.assertIsNone(snap.procs[0].llm)
+                build.assert_not_called()
+                get.assert_not_called()
+                read.assert_not_called()
+
+    def test_api_daemon_does_not_use_guessed_memory_as_a_budget(self):
+        # An independently detected API daemon may still report loaded IDs, without a guessed budget.
+        for memory in (3 * GiB, None):
+            with self.subTest(memory=memory), \
+                    patch("gputaskman.collector.build_view", return_value=LlmView()) as build:
+                snap = self.snapshot(FakeNvml(compute=[proc(9000, memory)]),
+                                     detail=ProcDetail(547, "foundrylocald"))
+                self.assertIsNotNone(snap.procs[0].llm)
+                build.assert_called_once()
+                self.assertEqual(build.call_args.args[1:3], (0, 0))
+                self.assertFalse(build.call_args.kwargs["attributed"])
+
+    def test_host_memory_availability_is_independent_of_host_engines(self):
+        for memory, expected in ((None, None), (NOT_AVAILABLE, None), (0, 0)):
+            with self.subTest(memory=memory):
+                snap = self.snapshot(FakeNvml(compute=[proc(9000, memory)], samples=[sample(9000, 47)]))
+                data = to_dict(snap)
+                local, host = data["processes"]
+                self.assertEqual(data["attributed"], expected)
+                self.assertIsNone(local["vram_bytes"])
+                self.assertEqual(local["vram_inferred_bytes"], expected)
+                self.assertIsNone(local["gpu_pct"])
+                self.assertEqual(host["vram_bytes"], expected)
+                self.assertEqual(host["gpu_pct"], 47)
+                self.assertIn("local owner is unresolved", to_text(snap))
+
+    def test_known_local_memory_is_independent_of_engine_availability(self):
+        self.child = False
+        for memory in (None, NOT_AVAILABLE, 0, 3 * GiB):
+            with self.subTest(memory=memory):
+                snap = self.snapshot(FakeNvml(compute=[proc(547, memory)], samples=[sample(547, 47)]))
+                data = to_dict(snap)
+                row, = data["processes"]
+                expected = None if memory in (None, NOT_AVAILABLE) else memory
+                self.assertEqual(data["attributed"], expected)
+                self.assertEqual(row["vram_bytes"], expected)
+                self.assertIsNone(row["vram_inferred_bytes"])
+                self.assertEqual(row["gpu_pct"], 47)
+                self.assertIsNone(row["engine_unavailable_reason"])
+                self.assertIsNone(row["host"])
+
+    def test_unknown_namespace_does_not_make_an_equal_pid_a_measured_local_owner(self):
+        self.child = None
+        data = to_dict(self.snapshot(FakeNvml(compute=[proc(547, 3 * GiB)], samples=[sample(547, 47)])))
+        local, host = data["processes"]
+        self.assertEqual((local["pid"], local["vram_bytes"], local["gpu_pct"]), (547, None, None))
+        self.assertEqual((host["pid"], host["host"], host["vram_bytes"]), (547, "nvml", 3 * GiB))
+        self.assertEqual(data["attributed"], 3 * GiB)
+
+    def test_extra_outside_compute_stays_a_guess_after_a_start_event(self):
         fake = FakeNvml(compute=[proc(9000, GiB), proc(2029701, 3 * GiB)])  # 9000: another container
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
             c = linux.LinuxCounters()
         per = self.sample(c, fake, holders={547}, cuda={547})
-        self.assertEqual((per[547].dedicated, per[547].inferred_by), (3 * GiB, "order"))
-        self.assertEqual(set(c.outside[KEY]), {9000})
+        self.assertEqual((per[547].inferred, per[547].inferred_by), (3 * GiB, "order"))
+        self.assertEqual(set(c.host_procs[KEY]), {9000, 2029701})
         fake.compute.append(proc(2029800, 2 * GiB))  # a new local job starts: one new PID on each side
         per = self.sample(c, fake, holders={547, 600}, cuda={547, 600})
-        self.assertEqual((per[600].dedicated, per[600].inferred_by), (2 * GiB, "consistent"))
+        self.assertEqual((per[600].inferred, per[600].inferred_by), (2 * GiB, "order"))
 
     def test_bare_metal_is_unchanged(self):
         fake = FakeNvml(compute=[proc(547, GiB)])
@@ -243,7 +699,7 @@ class ContainerTests(unittest.TestCase):
         self.child = False
         per = self.sample(c, fake, holders={547}, cuda={547})
         self.assertEqual((per[547].dedicated, per[547].inferred_by), (GiB, ""))
-        self.assertEqual(c.outside, {})
+        self.assertEqual(c.host_procs, {})
 
     def test_a_host_pid_equal_to_a_local_pid_is_still_a_host_pid(self):
         # Host PIDs 100 and 200 are container PIDs 10 and 100: local PID 100 is not host PID 100.
@@ -251,8 +707,8 @@ class ContainerTests(unittest.TestCase):
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
             c = linux.LinuxCounters()
         per = self.sample(c, fake, holders={10, 100}, cuda={10, 100})
-        self.assertEqual({pid: (g.dedicated, g.inferred_by) for pid, g in per.items()},
-                         {10: (GiB, "consistent"), 100: (4 * GiB, "consistent")})
+        self.assertEqual({pid: (g.inferred, g.inferred_by) for pid, g in per.items()},
+                         {10: (GiB, "order"), 100: (4 * GiB, "order")})
 
     def test_namespace_detection(self):
         linux.in_child_pid_namespace.cache_clear()
@@ -363,10 +819,8 @@ class UnattributedReportTests(unittest.TestCase):
 
     def test_llm_view_does_not_claim_cpu_inference_when_vram_is_unknown(self):
         d = ProcDetail(4242, "llama-server", cmdline=["llama-server", "-c", "4096"])
-        d.models = [SimpleNamespace(path="/m/x.gguf", gguf=True, sources=["mapped"], store_name=None,
-                                    kind="", kind_hint="", size=GiB)]
-        with patch("gputaskman.llm.dataclasses.replace", side_effect=lambda m, **kw: m), \
-                patch("gputaskman.llm.read_gguf", return_value=GgufInfo(path="/m/x.gguf", file_size=GiB, version=3)):
+        d.models = [MappedModel("/m/x.gguf", GiB, 0, True)]
+        with patch("gputaskman.llm.read_gguf", return_value=GgufInfo(path="/m/x.gguf", file_size=GiB, version=3)):
             known = build_view(d, 0, 0, None)
             unknown = build_view(d, 0, 0, None, attributed=False)
         self.assertTrue(any("CPU inference" in n for n in known.notes))

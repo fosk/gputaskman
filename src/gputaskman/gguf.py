@@ -2,6 +2,7 @@
 
 Only the header and tensor table are read (a few MB at most), never the weights.
 Tensor byte sizes come from the tensor offset table, so new quant types don't need a lookup table.
+A model split across files (gguf-split) is read part by part and summed into one model.
 """
 
 from __future__ import annotations
@@ -24,6 +25,11 @@ FILE_TYPES = {
 }
 
 _BLK_RE = re.compile(r"^blk\.(\d+)\.")
+# llama.cpp's split file names (llama_split_path): <prefix>-00001-of-00003.gguf
+_SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+# Longest string kept from a header. Keys and tensor names are far shorter, so a longer one is corruption;
+# a longer value (an embedded tokenizer.json, say) is skipped, never read into memory.
+_MAX_STRING = 1 << 20
 
 
 @dataclass
@@ -36,9 +42,18 @@ class GgufInfo:
     tensor_bytes: int = 0
     layer_bytes: dict[int, int] = field(default_factory=dict)  # blk index -> bytes
     token_embd_bytes: int = 0
+    # per_layer_token_embd (Gemma 3n, Qwen4): an input table like token_embd, so llama.cpp keeps it on the CPU
+    ple_bytes: int = 0
     output_bytes: int = 0  # output.weight (or tied token_embd copy) + output_norm
     other_bytes: int = 0
     error: str | None = None
+    split_parts: list[str] = field(default_factory=list)  # merged split model: the part files read, first part first
+    # merged split model: files at a part's path whose split.no or split.count say they are not that part
+    split_mismatched: list[str] = field(default_factory=list)
+    split_unreadable: list[str] = field(default_factory=list)  # merged split model: part files whose header failed
+    split_first_missing: bool = False  # merged split model: part 1 (which carries model metadata) was not read
+    # (name, elements, bytes) per tensor, so the parts of a split model can be tallied as one
+    tensors: list[tuple[str, int, int]] = field(default_factory=list, repr=False, compare=False)
 
     def meta(self, key: str, default=None):
         arch = self.metadata.get("general.architecture", "")
@@ -52,6 +67,8 @@ class GgufInfo:
     def kind(self) -> str:
         """What the file is, from header keys only (most specific first)."""
         t = self.metadata.get("general.type", "model")
+        if self.tensor_bytes and self.ple_bytes == self.tensor_bytes and (not self.split_part or self.split_complete):
+            return "per-layer embeddings"  # an external PLE table that llama.cpp loads beside the model
         if self.arch == "clip" or t == "mmproj":
             return "vision projector"
         if t == "adapter":
@@ -97,6 +114,40 @@ class GgufInfo:
         return self.meta("attention.sliding_window")
 
     @property
+    def recurrent_layers(self) -> list[bool] | None:
+        """Which layers of a hybrid model are recurrent (linear attention or state space), as llama.cpp reads it:
+        attention.recurrent_layers, one flag a layer or one flag for every layer, else all but every
+        full_attention_interval-th layer. None when the header has neither; a runtime default for its architecture
+        is not guessed."""
+        n = self.n_layers
+        flags = self.meta("attention.recurrent_layers")
+        if isinstance(flags, int) and not isinstance(flags, bool) and flags >= 0 and n > 0:
+            return [bool(flags)] * n  # llama.cpp repeats a uint32 scalar across every layer
+        if (isinstance(flags, list) and len(flags) == n > 0
+                and all(isinstance(f, int) for f in flags)):  # bool, uint32 or int32, as llama.cpp loads it
+            return [bool(f) for f in flags]
+        every = self.meta("full_attention_interval")
+        if isinstance(every, int) and not isinstance(every, bool) and every > 0 and n > 0:
+            return [(i + 1) % every != 0 for i in range(n)]
+        return None
+
+    @property
+    def split_count(self) -> int:
+        """Number of files a gguf-split model is in (split.count), 0 when the file is not split."""
+        count = self.metadata.get("split.count")
+        return count if isinstance(count, int) and not isinstance(count, bool) else 0
+
+    @property
+    def split_part(self) -> bool:
+        """One part of a model split across several files (gguf-split), or the whole model merged from them."""
+        return self.split_count > 1
+
+    @property
+    def split_complete(self) -> bool:
+        """The whole model merged from every part of its split."""
+        return self.split_part and len(self.split_parts) == self.split_count
+
+    @property
     def params_label(self) -> str:
         n = self.n_params
         if n >= 1e9:
@@ -106,19 +157,21 @@ class GgufInfo:
         return str(n)
 
     def gpu_weight_bytes(self, n_gpu_layers: int | None = None) -> int:
-        """Bytes llama.cpp would place on the GPU. Input embeddings always stay on the CPU."""
-        L = self.n_layers or len(self.layer_bytes)
+        """Bytes llama.cpp would place on the GPU. Input tables (token_embd, per_layer_token_embd) stay on the CPU."""
+        L = self.n_layers or (max(self.layer_bytes) + 1 if self.layer_bytes else 0)
         ngl = L + 1 if n_gpu_layers is None or n_gpu_layers < 0 else n_gpu_layers
         first_gpu = max(L - ngl, 0)
         total = sum(b for i, b in self.layer_bytes.items() if i >= first_gpu)
         if ngl > L:
             total += self.output_bytes
-        if not self.layer_bytes:  # non-transformer (e.g. CLIP/whisper): assume everything goes up
-            total = self.tensor_bytes
+        if not self.layer_bytes and (not self.split_part or self.split_complete):
+            # non-transformer (e.g. CLIP/whisper): everything goes up. One part alone, or some parts, can't say that.
+            total = self.tensor_bytes - self.ple_bytes
         return total
 
     def kv_bytes_per_token(self, type_bytes: float = 2.0) -> int | None:
-        """Per-token KV cache cost (K+V, all layers) at the given element size (f16 = 2)."""
+        """Per-token KV cache cost (K+V of each layer that keeps one) at the given element size (f16 = 2).
+        A recurrent layer keeps a fixed-size state per sequence instead, so it adds nothing here."""
         L = self.n_layers
         n_head = self.meta("attention.head_count")
         n_kv = self.meta("attention.head_count_kv", n_head)
@@ -133,7 +186,8 @@ class GgufInfo:
         if not k_len or not v_len:
             return None
         per_layer = n_kv if isinstance(n_kv, list) else [n_kv] * L
-        elems = sum(int(h) * (k_len + v_len) for h in per_layer[:L])
+        recurrent = self.recurrent_layers or [False] * L
+        elems = sum(int(h) * (k_len + v_len) for h, r in zip(per_layer[:L], recurrent) if not r)
         return int(elems * type_bytes)
 
 
@@ -143,17 +197,23 @@ class _Reader:
         self.v = version
 
     def unpack(self, fmt: str):
-        size = struct.calcsize(fmt)
-        data = self.f.read(size)
-        if len(data) != size:
-            raise EOFError("truncated GGUF header")
-        return struct.unpack(fmt, data)[0]
+        return struct.unpack(fmt, self.read(struct.calcsize(fmt)))[0]
 
     def length(self) -> int:
         return self.unpack("<Q" if self.v >= 2 else "<I")
 
+    def read(self, n: int) -> bytes:
+        data = self.f.read(n)
+        if len(data) != n:
+            raise EOFError("truncated GGUF header")
+        return data
+
     def string(self) -> str:
-        return self.f.read(self.length()).decode("utf-8", "replace")
+        """A key or tensor name."""
+        n = self.length()
+        if n > _MAX_STRING:
+            raise ValueError(f"GGUF string length {n} is not plausible")
+        return self.read(n).decode("utf-8", "replace")
 
     def skip_string(self) -> None:
         self.f.seek(self.length(), 1)
@@ -162,14 +222,18 @@ class _Reader:
         if vtype in _SCALARS:
             return self.unpack(_SCALARS[vtype])
         if vtype == _STRING:
-            return self.string()
+            n = self.length()
+            if n > _MAX_STRING:
+                self.f.seek(n, 1)
+                return f"<string[{n} bytes]>"
+            return self.read(n).decode("utf-8", "replace")
         if vtype == _ARRAY:
             etype = self.unpack("<I")
             n = self.length()
             if etype in _SCALARS:
                 size = struct.calcsize(_SCALARS[etype])
                 if n <= 4096:
-                    raw = self.f.read(size * n)
+                    raw = self.read(size * n)
                     return list(struct.unpack("<" + _SCALARS[etype][1] * n, raw))
                 self.f.seek(size * n, 1)
                 return f"<array[{n}]>"
@@ -222,12 +286,24 @@ def _read_cached(path: str, size: int, mtime: float) -> GgufInfo:
     except Exception as e:  # noqa: BLE001 - show the problem in the UI rather than crash
         info.error = f"{type(e).__name__}: {e}"
         return info
+    for key in ("split.no", "split.count"):  # gguf-split writes them as u16; anything else is not a split part
+        value = info.metadata.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFF):
+            info.error = f"invalid {key}: {value!r:.40}"
+            return info
 
     tensors.sort()
-    names = set()
     for i, (offset, name, n) in enumerate(tensors):
         end = tensors[i + 1][0] if i + 1 < len(tensors) else size - data_start
-        nbytes = max(end - offset, 0)
+        info.tensors.append((name, n, max(end - offset, 0)))
+    _tally(info, info.tensors, complete=not info.split_part)
+    return info
+
+
+def _tally(info: GgufInfo, tensors: list[tuple[str, int, int]], *, complete: bool = True) -> None:
+    """Sort tensor bytes into what llama.cpp puts on the GPU (layers, output) and what stays on the CPU."""
+    names = set()
+    for name, n, nbytes in tensors:
         info.n_params += n
         info.tensor_bytes += nbytes
         names.add(name)
@@ -237,13 +313,14 @@ def _read_cached(path: str, size: int, mtime: float) -> GgufInfo:
             info.layer_bytes[idx] = info.layer_bytes.get(idx, 0) + nbytes
         elif name.startswith("token_embd."):
             info.token_embd_bytes += nbytes
+        elif name.startswith("per_layer_token_embd."):
+            info.ple_bytes += nbytes
         elif name.startswith("output"):
             info.output_bytes += nbytes
         else:
             info.other_bytes += nbytes
-    if "output.weight" not in names and info.layer_bytes:
+    if complete and "output.weight" not in names and info.layer_bytes:
         info.output_bytes += info.token_embd_bytes  # tied embeddings: llama.cpp puts a copy on the GPU
-    return info
 
 
 def read_gguf(path: str) -> GgufInfo | None:
@@ -252,3 +329,75 @@ def read_gguf(path: str) -> GgufInfo | None:
     except OSError:
         return None
     return _read_cached(path, st.st_size, st.st_mtime)
+
+
+def split_paths(path: str, count: int) -> list[str] | None:
+    """Every part of a split model, derived from any one part's name the way llama.cpp does it; None if the
+    name doesn't follow llama.cpp's pattern for `count` parts (llama.cpp then can't find the other parts either)."""
+    folder, base = os.path.split(path)
+    m = _SPLIT_RE.match(base)
+    if not m or int(m[3]) != count or not 1 <= int(m[2]) <= count:
+        return None
+    return [os.path.join(folder, f"{m[1]}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
+
+
+def split_key(part: GgufInfo) -> str | None:
+    """The first part's path of the split model `part` belongs to, from its name alone (no other file is read).
+    None unless `part` is a split part whose name and split.no agree, as llama.cpp requires."""
+    paths = split_paths(part.path, part.split_count) if part.split_part and not part.error else None
+    if paths is None:
+        return None
+    number = int(_SPLIT_RE.match(os.path.basename(part.path))[2])
+    return paths[0] if part.metadata.get("split.no") == number - 1 else None
+
+
+def merge_split(part: GgufInfo) -> GgufInfo:
+    """The whole model a split part belongs to: part 1's metadata (gguf-split writes it there only) and the
+    tensors of every part found, so one model is counted once and its tied output is judged across parts.
+
+    llama.cpp loads every part from part 1's name, so a part with model evidence means its siblings are
+    loaded too. Parts missing on disk are left out, and so is a file at a part's path whose split.no or
+    split.count say it is not that part; split_parts and split_mismatched say which. The result is cached
+    until a part's size or modification time changes.
+    """
+    if split_key(part) is None:
+        return part
+    stats = []
+    for path in split_paths(part.path, part.split_count) or []:
+        try:
+            st = os.stat(path)
+        except OSError:
+            stats.append((path, None, None))
+        else:
+            stats.append((path, st.st_size, st.st_mtime))
+    return _merge_cached(tuple(stats)) or part
+
+
+@lru_cache(maxsize=16)
+def _merge_cached(parts: tuple[tuple[str, int | None, float | None], ...]) -> GgufInfo | None:
+    found, mismatched, unreadable = [], [], []
+    first = None
+    for number, (path, size, mtime) in enumerate(parts):
+        info = _read_cached(path, size, mtime) if size is not None else None
+        if info is None:
+            continue
+        if info.error:
+            unreadable.append(path)
+            continue
+        if info.metadata.get("split.no") != number or info.split_count != len(parts):
+            mismatched.append(path)
+            continue
+        if number == 0:
+            first = info
+        found.append(info)
+    if not found:
+        return None
+    metadata = dict(first.metadata) if first is not None else {"split.count": len(parts)}
+    model = GgufInfo(path=first.path if first is not None else found[0].path,
+                     file_size=sum(i.file_size for i in found),
+                     version=first.version if first is not None else found[0].version,
+                     metadata=metadata, split_parts=[i.path for i in found],
+                     split_mismatched=mismatched, split_unreadable=unreadable,
+                     split_first_missing=first is None)
+    _tally(model, [t for i in found for t in i.tensors], complete=model.split_complete)
+    return model

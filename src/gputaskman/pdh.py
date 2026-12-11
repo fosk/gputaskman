@@ -8,6 +8,7 @@ nvidia-smi/NVML report per-process memory as "N/A".
 from __future__ import annotations
 
 import ctypes
+import math
 import re
 from collections import defaultdict
 from ctypes import wintypes
@@ -16,6 +17,15 @@ from dataclasses import dataclass, field
 PDH_FMT_DOUBLE = 0x00000200
 PDH_FMT_NOCAP100 = 0x00008000
 PDH_MORE_DATA = 0x800007D2
+MAX_PROCESS_ENGINE_PERCENT = 1000.0
+ENGINE_UNAVAILABLE_REASON = (
+    "Windows per-process GPU engine counter was outside the supported 0-1000% range; "
+    "engine readings are unavailable for this sample."
+)
+
+
+def valid_engine_counter(value: float) -> bool:
+    return math.isfinite(value) and 0 <= value <= MAX_PROCESS_ENGINE_PERCENT
 
 
 class _Value(ctypes.Union):
@@ -73,6 +83,7 @@ class ProcGpu:
     committed: float = 0.0  # all GPU memory this process allocated, resident or not ("Total Committed")
     engines: dict[str, float] = field(default_factory=lambda: defaultdict(float))  # engtype -> util %
     available: set[str] = field(default_factory=lambda: {"dedicated", "shared", "committed", "engine"})
+    engine_reason: str = ""
 
     @property
     def paged_available(self) -> bool:
@@ -80,10 +91,26 @@ class ProcGpu:
     # False when per-process VRAM is unavailable. Native NVML may still report engines independently;
     # WSL charges every Linux process's VRAM and engine activity to the Windows VM worker.
     attributed: bool = True
-    # WSL: VRAM matched from the VM's GPU contexts (see wslhost.ContextTracker). An exact counter value whose
-    # owner is inferred; kept apart from `dedicated` so it isn't counted twice next to the WSL VM row.
+    # VRAM matched from WSL VM contexts or container host PIDs. An exact counter value whose owner is
+    # inferred; kept apart from `dedicated` so it isn't counted twice next to the measured host row.
     inferred: float | None = None
     inferred_by: str = ""  # "consistent" (candidates agree on bytes) | "order" (heuristic owner)
+    # DRM without fdinfo (Asahi): bytes of the GPU's DRM nodes this process has mapped, from /proc/<pid>/maps. An
+    # estimate of its GPU buffers (unmapped buffers are missing, shared ones can repeat across processes): shown
+    # with "~", never summed, never used for sorting, model budgets or scan priority (rules 1 and 4).
+    mapped_estimate: float | None = None
+    # DRM fdinfo (amdgpu, Intel): resident bytes in every buffer this process can reach, shared ones included. A reference
+    # for display only; the same buffer can appear under several processes, so these are never summed. None: unknown.
+    resident_vram: float | None = None
+    resident_gtt: float | None = None
+    drm_reason: str = ""  # DRM fdinfo: why dedicated/shared are n/a (drm.REASON_*); empty when they are measured
+    kfd: bool = False  # amdgpu: holds /dev/kfd (ROCm/HIP), whose compute isn't timed per process
+    # macOS footprint: swapped bytes in categories charged to graphics. None when footprint did not report
+    # the field. Never derived from commit minus resident, and never added to dedicated.
+    graphics_swapped: float | None = None
+    # Legacy Windows counters include allocations shared with other processes.
+    wddm_dedicated_usage: float | None = None
+    wddm_shared_usage: float | None = None
 
     @property
     def shown_vram(self) -> float | None:
@@ -107,6 +134,7 @@ class ProcGpu:
 class AdapterGpu:
     dedicated: float | None = None
     shared: float | None = None
+    util_gpu: float | None = None
 
 
 class GpuCounters:
@@ -128,12 +156,17 @@ class GpuCounters:
         self._query = wintypes.HANDLE()
         self._check(_pdh.PdhOpenQueryW(None, 0, ctypes.byref(self._query)), "PdhOpenQuery")
         self._handles: dict[str, wintypes.HANDLE] = {}
+        self.fallback_counters: set[str] = set()
         for key, paths in self._COUNTERS.items():
-            for path in paths:
+            for index, path in enumerate(paths):
                 h = wintypes.HANDLE()
                 if _pdh.PdhAddEnglishCounterW(self._query, path, 0, ctypes.byref(h)) == 0:
                     self._handles[key] = h
+                    if index:
+                        self.fallback_counters.add(key)
                     break
+        self.dedicated_counter_missing = "dedicated" not in self._handles
+        self.shared_counter_missing = "shared" not in self._handles
         _pdh.PdhCollectQueryData(self._query)  # rate counters need a baseline sample
 
     @staticmethod
@@ -168,6 +201,9 @@ class GpuCounters:
         if _pdh.PdhCollectQueryData(self._query) != 0:
             return {}, {}
         procs: dict[int, dict[int, ProcGpu]] = defaultdict(dict)
+        engine_usage: dict[tuple[int, int, int], float] = defaultdict(float)
+        invalid_processes: set[tuple[int, int]] = set()
+        invalid_adapters: set[int] = set()
 
         def proc(luid: int, pid: int) -> ProcGpu:
             p = procs[luid].get(pid)
@@ -180,16 +216,41 @@ class GpuCounters:
                 m = _PROC_RE.match(name)
                 if m:
                     p = proc(luid_key(m[2], m[3]), int(m[1]))
-                    setattr(p, attr, getattr(p, attr) + val)
-                    p.available.add(attr)
+                    if attr in getattr(self, "fallback_counters", set()):
+                        field_name = f"wddm_{attr}_usage"
+                        current = getattr(p, field_name)
+                        setattr(p, field_name, (current if current is not None else 0.0) + val)
+                    else:
+                        setattr(p, attr, getattr(p, attr) + val)
+                        p.available.add(attr)
         for name, val in self._read("engine"):
             m = _ENGINE_RE.match(name)
             if m:
-                p = proc(luid_key(m[2], m[3]), int(m[1]))
-                p.engines[_norm_engine(m[6])] += val
-                p.available.add("engine")
+                luid = luid_key(m[2], m[3])
+                pid = int(m[1])
+                engine_key = (luid, int(m[4]), int(m[5]))
+                if not valid_engine_counter(val):
+                    p = proc(luid, pid)
+                    p.engines.clear()
+                    p.available.discard("engine")
+                    p.engine_reason = ENGINE_UNAVAILABLE_REASON
+                    invalid_processes.add((luid, pid))
+                    invalid_adapters.add(luid)
+                    continue
+                if (luid, pid) not in invalid_processes:
+                    p = proc(luid, pid)
+                    p.engines[_norm_engine(m[6])] += val
+                    p.available.add("engine")
+                engine_usage[engine_key] += val
 
         adapters: dict[int, AdapterGpu] = defaultdict(AdapterGpu)
+        for key, usage in engine_usage.items():
+            if key[0] in invalid_adapters:
+                continue
+            luid, _physical, _engine = key
+            adapter = adapters[luid]
+            usage = min(100.0, max(0.0, usage))
+            adapter.util_gpu = max(adapter.util_gpu if adapter.util_gpu is not None else 0.0, usage)
         for attr, key in (("dedicated", "a_dedicated"), ("shared", "a_shared")):
             for name, val in self._read(key):
                 m = _ADAPTER_RE.match(name)
