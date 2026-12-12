@@ -896,6 +896,16 @@ NPU are not graphics adapters and are not listed; NVIDIA GPUs in TCC or MCDM mod
 (below). AMD and NVIDIA hardware coverage is described below; configurations
 with multiple GPUs and mixed vendors need further hardware validation. `--once` and `--json`
 still default to GPU 0; use `--gpu N` to collect another device without changing the snapshot format.
+
+`gputaskman --sensors [--gpu N]` prints JSON for bug reports. It shows the temperature gputaskman
+displays for that GPU, along with what each source behind it returned: every `temp*` file in the
+card's sysfs `hwmon` directories and CPU sensors (`k10temp`, `zenpower`, `coretemp`) on Linux, and
+for AMD GPUs the raw AMD SMI temperature metrics and AMD ADL readings (all supported PMLog sensors
+and the OverdriveN edge reading). Read errors are kept rather than dropped; exception messages and
+local paths are omitted. It is read-only, uses only read APIs gputaskman's collectors already use,
+and includes no process names or serial numbers. Sysfs input/critical files are in milli-C; AMD
+SMI and the ADL PMLog edge value are in C; ADL OverdriveN is in milli-C. Not yet run on AMD
+hardware; the AMD paths are covered by mocks only.
 Device telemetry is matched to WDDM adapters by PCI location, not display name or enumeration order.
 If a unique match cannot be established, telemetry is unavailable; buffer logs can still span devices,
 so model-buffer attribution across GPUs is not yet reliable. This conservative matching also applies

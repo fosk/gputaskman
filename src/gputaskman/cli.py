@@ -195,6 +195,9 @@ def main() -> None:
     ap.add_argument("--json", action="store_true", help="print one JSON snapshot and exit (implies --once)")
     ap.add_argument("--gpu", type=int, help="show only this GPU (TUI default: all; one-shot default: 0)")
     ap.add_argument("--list-gpus", action="store_true", help="list selectable GPU adapters and exit")
+    ap.add_argument("--sensors", action="store_true",
+                    help="print, as JSON, what each temperature source returned for the selected GPU and exit "
+                         "(read-only; for bug reports)")
     ap.add_argument("--no-host", action="store_true",
                     help="WSL: don't read Windows host GPU counters through interop (WSL VM total, Windows apps)")
     ap.add_argument("--no-system", action="store_true",
@@ -243,6 +246,22 @@ def main() -> None:
         return
 
     _check_gpu(ap, args.gpu)
+
+    if args.sensors:
+        import json
+
+        from .collector import Collector
+        from .sensors import report
+
+        try:
+            c = Collector(args.gpu or 0, host=False)
+        except ValueError as error:
+            ap.error(str(error))
+        try:
+            print(json.dumps(report(c), indent=2))
+        finally:
+            c.close()
+        return
 
     if args.once or args.json:
         from .collector import Collector
