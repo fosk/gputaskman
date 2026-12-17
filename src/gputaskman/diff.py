@@ -36,8 +36,9 @@ def load(path: str) -> dict:
 
 
 def change(before, after) -> dict:
-    return {"before": before, "after": after,
-            "delta": after - before if before is not None and after is not None else None}
+    before, after = _finite(before), _finite(after)
+    delta = _finite(after - before) if before is not None and after is not None else None
+    return {"before": before, "after": after, "delta": delta}
 
 
 def _get(d: dict | None, key: str):
@@ -45,8 +46,8 @@ def _get(d: dict | None, key: str):
 
 
 def _unattributed(s: dict):
-    used, attributed = s.get("vram_used"), s.get("attributed")
-    return used - attributed if used is not None and attributed is not None else None
+    used, attributed = _finite(s.get("vram_used")), _finite(s.get("attributed"))
+    return _finite(used - attributed) if used is not None and attributed is not None else None
 
 
 PLACEHOLDER_NAMES = ("?", "(outside this container)", "(unresolved host PID)")  # never pair these by name
@@ -56,9 +57,17 @@ def _named(p: dict) -> bool:
     return p.get("host") not in ("outside", "nvml") and p.get("name") not in PLACEHOLDER_NAMES
 
 
+def _finite(v) -> float | None:
+    """A finite recorded number, kept as recorded, or None. An integer too large for a float is not a reading."""
+    try:
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    except OverflowError:
+        return None
+
+
 def _started(p: dict) -> float | None:
-    v = p.get("started_at")
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 else None
+    v = _finite(p.get("started_at"))
+    return v if v is not None and v > 0 else None
 
 
 def _recycled(b: dict, a: dict) -> bool:
@@ -115,12 +124,18 @@ def match(before: list[dict], after: list[dict]) -> list[tuple[dict | None, dict
     return pairs
 
 
-def _segments(p: dict | None) -> tuple[dict, dict]:
-    sums: dict[str, int] = {}
+def _segments(p: dict | None) -> tuple[dict[str, int | None], dict[str, bool]]:
+    sums: dict[str, int | None] = {}
     exact: dict[str, bool] = {}
-    for s in (_get(p, "llm") or {}).get("segments") or []:
+    llm_data = _get(p, "llm")
+    for s in (llm_data.get("segments") if isinstance(llm_data, dict) else None) or []:
+        if not isinstance(s, dict):
+            continue
         k = s.get("kind") or "unknown"
-        sums[k] = sums.get(k, 0) + int(s.get("bytes") or 0)
+        raw = _finite(s.get("bytes"))
+        total = sums.get(k, 0)
+        # A partial sum would understate this kind's total.
+        sums[k] = total + int(raw) if total is not None and raw is not None else None
         exact[k] = exact.get(k, True) and bool(s.get("exact"))
     return sums, exact
 
@@ -243,8 +258,9 @@ def diff(before: dict, after: dict) -> dict:
     device["unattributed"] = change(_unattributed(before), _unattributed(after))
     procs = [_proc(b, a, how) for b, a, how in match(before["processes"], after["processes"])]
     procs.sort(key=_size, reverse=True)
-    taken_b, taken_a = before.get("taken"), after.get("taken")
-    seconds = round(taken_a - taken_b, 1) if isinstance(taken_b, (int, float)) and isinstance(taken_a, (int, float)) else None
+    taken_b, taken_a = _finite(before.get("taken")), _finite(after.get("taken"))
+    delta = taken_a - taken_b if taken_b is not None and taken_a is not None else None
+    seconds = round(delta, 1) if _finite(delta) is not None else None
     return {"gpu": after.get("gpu"), "backend": after.get("backend"),
             "adapter_check": adapter_check, "adapter_note": adapter_note, "seconds": seconds,
             "memory_note": after.get("memory_note") or before.get("memory_note"),

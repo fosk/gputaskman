@@ -111,7 +111,8 @@ def _pci_parents(entries: list | None) -> dict[int, dict]:
     def visit(entry, pci=None):
         if not isinstance(entry, dict):
             return
-        if entry.get("IOClass") == "IOPCIDevice":
+        # IOPCIDevice nubs carry their class in IOObjectClass (ioreg -a); IOClass is for matched drivers.
+        if entry.get("IOObjectClass") == "IOPCIDevice" or entry.get("IOClass") == "IOPCIDevice":
             pci = entry
         if pci is not None and isinstance(entry.get("PerformanceStatistics"), dict):
             key = _number(entry.get("IORegistryEntryID"))
@@ -122,8 +123,12 @@ def _pci_parents(entries: list | None) -> dict[int, dict]:
                     ambiguous.add(key)
                 else:
                     parents[key] = found
-        for child in entry.get("IORegistryEntryChildren") or []:
-            visit(child, pci)
+        children = entry.get("IORegistryEntryChildren")
+        if isinstance(children, dict):  # ioreg -a -t stores each ancestor's child as a single dict
+            visit(children, pci)
+        elif isinstance(children, list):
+            for child in children:
+                visit(child, pci)
 
     for entry in entries or []:
         visit(entry)
@@ -131,7 +136,8 @@ def _pci_parents(entries: list | None) -> dict[int, dict]:
 
 
 def _read_pci_parents() -> dict[int, dict]:
-    return _pci_parents(_ioreg("-l", "-p", "IOService", "-c", "IOPCIDevice"))
+    # -t -d 1 -c IOAccelerator archives only accelerators and their ancestor chains, not every PCI subtree.
+    return _pci_parents(_ioreg("-l", "-p", "IOService", "-t", "-d", "1", "-c", "IOAccelerator"))
 
 
 def _has_amd(entries: list | None) -> bool:

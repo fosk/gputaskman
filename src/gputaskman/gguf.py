@@ -150,7 +150,7 @@ class GgufInfo:
     @property
     def params_label(self) -> str:
         n = self.n_params
-        if n >= 1e9:
+        if round(n / 1e6) >= 1000:  # 999.6M rounds to 1000M, so it is shown as 1.0B
             return f"{n / 1e9:.1f}B"
         if n >= 1e6:
             return f"{n / 1e6:.0f}M"

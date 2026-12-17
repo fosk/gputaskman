@@ -13,7 +13,10 @@ import time
 _OLLAMA_BLOB = re.compile(r"^(.*)[\\/]blobs[\\/]sha256-([0-9a-f]{64})$", re.I)
 _HF_REPO = re.compile(r"[\\/]models--([^\\/]+?)--([^\\/]+)[\\/]snapshots[\\/]", re.I)
 _HF_BLOB = re.compile(r"^(.*)[/\\]models--([^/\\]+?)--([^/\\]+)[/\\]blobs[/\\]([^/\\]+)$", re.I)
-_HF_WEIGHT = re.compile(r"^model(?:-\d{1,5}-of-\d{1,5})?\.safetensors$", re.I)
+_HF_WEIGHT = re.compile(
+    r"^(?:model\.safetensors|pytorch_model\.(?:safetensors|bin)|"
+    r"(?:model|pytorch_model)-\d{1,5}-of-\d{1,5}\.(?:safetensors|bin))$",
+    re.I)
 _HF_BLOB_BUDGET = 400
 _TTL = 60.0
 _ollama_cache: dict[str, tuple[float, dict[str, list[str]]]] = {}

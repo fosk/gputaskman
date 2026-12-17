@@ -39,7 +39,11 @@ _VRAM_USED = next(reader for key, _label, _kind, reader in METRICS if key == "vr
 
 
 def _number(v) -> float | None:
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    """A finite recorded number, kept as recorded, or None. An integer too large for a float is not a reading."""
+    try:
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    except OverflowError:
+        return None
 
 
 def _dev(s: dict, key: str):
@@ -247,7 +251,10 @@ def _span(seconds: float) -> str:
 
 
 def _when(t: float) -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+    except (OSError, OverflowError, ValueError):
+        return f"{t:.3f} unix"
 
 
 def to_text(d: dict, top: int = TOP) -> str:
@@ -272,7 +279,9 @@ def to_text(d: dict, top: int = TOP) -> str:
                            f" {m['readings']:>5}/{r['samples']:<4}")
             vram = r["metrics"].get("vram_used")
             if vram and (at := vram.get("peak_at")) is not None:
-                out.append(f"VRAM used peaked at {_when(at)} ({at:.3f} unix).")
+                when = _when(at)
+                suffix = "" if when.endswith(" unix") else f" ({at:.3f} unix)"
+                out.append(f"VRAM used peaked at {when}{suffix}.")
         if r["memory_note"]:
             out.append(r["memory_note"])
         procs = r["processes"][:top]

@@ -101,10 +101,10 @@ def amdsmi_temps(amdsmi) -> dict:
 
 
 def adl_temps(adl) -> dict:
-    """Raw AMD ADL readings: every supported PMLog sensor (index 8 is edge temperature) and OverdriveN."""
+    """Raw AMD ADL readings: every supported PMLog sensor (8 is edge, 28 is GFX) and OverdriveN."""
     if getattr(adl, "index", None) is None:
         return {"available": False}
-    from .adl import _ADL_OVERDRIVE_TEMPERATURE_EDGE, _Metrics
+    from .adl import _ADL_OVERDRIVE_TEMPERATURE_EDGE, _Metrics, _PMLOG_TEMPERATURE_EDGE
 
     out: dict = {"available": True}
     pmlog = adl._optional("ADL2_New_QueryPMLogData_Get", [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_Metrics)])
@@ -115,7 +115,7 @@ def adl_temps(adl) -> dict:
         metrics.size = ctypes.sizeof(metrics)
         try:
             status = pmlog(adl.context, adl.index, ctypes.byref(metrics))
-            out["pmlog"] = {"status": status, "edge_sensor_index": 8, "edge_unit": "C",
+            out["pmlog"] = {"status": status, "edge_sensor_index": _PMLOG_TEMPERATURE_EDGE, "edge_unit": "C",
                             "supported": {str(i): s.value for i, s in enumerate(metrics.sensors) if s.supported}}
         except (OSError, AttributeError) as error:
             out["pmlog"] = {"error": _error(error)}

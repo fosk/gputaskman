@@ -321,6 +321,65 @@ class CountersTests(unittest.TestCase):
             _, measured = self.sample(c, [amd, dict(amd), intel], [], now=1)
         self.assertEqual(measured[22].dedicated, 300)
 
+    def test_pci_parent_uses_ioobjectclass_and_ioreg_tree_chain(self):
+        # Issue #172 (ioreg3/ioreg4, 2019 MacBook Pro 16" dual-GPU): IOPCIDevice nubs carry IOObjectClass
+        # (not IOClass), sit behind PCIe bridges, and ioreg -a -t stores each ancestor's child as a dict.
+        def chain(*nodes):
+            cur = dict(nodes[-1])
+            for node in reversed(nodes[:-1]):
+                cur = {**node, "IORegistryEntryChildren": cur}
+            return cur
+
+        amd = {"IORegistryEntryID": 0x1000007c2, "IOClass": "AMDRadeonX6000_AMDNavi14GraphicsAccelerator",
+               "IOObjectClass": "AMDRadeonX6000_AMDNavi14GraphicsAccelerator",
+               "PerformanceStatistics": {"inUseVidMemoryBytes": 940 * 1024**2, "GPU Activity(%)": 5}}
+        intel = {"IORegistryEntryID": 0x100000743, "IOClass": "IntelAccelerator",
+                 "IOObjectClass": "IntelAccelerator",
+                 "PerformanceStatistics": {"gartUsedBytes": 512 * 1024**2, "gartSizeBytes": 1536 * 1024**2}}
+        root = ({"IOObjectClass": "IORegistryEntry", "IORegistryEntryName": "Root"},
+                {"IOObjectClass": "IOPlatformExpertDevice", "IORegistryEntryName": "MacBookPro16,1"},
+                {"IOObjectClass": "AppleACPIPCI", "IORegistryEntryName": "AppleACPIPCI"})
+        bridges = ({"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "PEG0", "IOName": "pci-bridge"},
+                   {"IOObjectClass": "IOPCI2PCIBridge", "IORegistryEntryName": "IOPP"},
+                   {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "EGP0", "IOName": "pci-bridge"},
+                   {"IOObjectClass": "IOPCI2PCIBridge", "IORegistryEntryName": "IOPP"},
+                   {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "EGP1", "IOName": "pci-bridge"},
+                   {"IOObjectClass": "IOPCI2PCIBridge", "IORegistryEntryName": "IOPP"})
+        gfx0 = {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "GFX0", "IOName": "display",
+                "model": b"AMD Radeon Pro 5500M\0", "VRAM,totalMB": 4080, "ATY,memsize": 4278190080}
+        ctrl = {"IOObjectClass": "AMDRadeonX6000_AmdRadeonControllerNavi14",
+                "IOClass": "AMDRadeonX6000_AmdRadeonControllerNavi14"}
+        igpu = {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "IGPU", "IOName": "display",
+                "model": b"Intel UHD Graphics 630\0"}
+        tree = plistlib.loads(plistlib.dumps([
+            chain(*root, *bridges, gfx0, ctrl, amd),
+            chain(*root, *bridges, gfx0, amd),
+            chain(*root, igpu, intel),
+        ]))
+
+        with patch.object(macos, "_ioreg", side_effect=[[amd, dict(amd), intel], tree]) as ioreg:
+            found = macos.enumerate_adapters()
+        self.assertEqual(ioreg.call_args_list[1].args,
+                         ("-l", "-p", "IOService", "-t", "-d", "1", "-c", "IOAccelerator"))
+        self.assertEqual([(a.luid, a.name, a.vendor_id, a.dedicated_vram) for a in found],
+                         [(0x1000007c2, "AMD Radeon Pro 5500M", macos.VENDOR_AMD, 4080 * 1024**2),
+                          (0x100000743, "Intel UHD Graphics 630", macos.VENDOR_INTEL, 1536 * 1024**2)])
+
+        c, _ = self.counters({}, {})
+        c.select_adapter(found[0], multiple=True)
+        with patch.object(macos, "_ioreg", return_value=tree):
+            _, measured = self.sample(c, [amd, dict(amd), intel], [], now=1)
+        self.assertEqual(measured[0x1000007c2].dedicated, 940 * 1024**2)
+        self.assertEqual((c.device.name, c.device.mem_total), ("AMD Radeon Pro 5500M", 4080 * 1024**2))
+        self.assertNotIn("total is unavailable", c.status)
+
+        # ATY,memsize fallback when VRAM,totalMB is absent, plus list children and conflict rejection.
+        memsize_only = {k: v for k, v in gfx0.items() if k != "VRAM,totalMB"}
+        list_tree = [{"IOObjectClass": "IOPCIDevice", **memsize_only, "IORegistryEntryChildren": [amd]}]
+        self.assertEqual(macos.parse_accelerator([amd], macos._pci_parents(list_tree)).total, 4278190080)
+        conflict = {"IOObjectClass": "IOPCIDevice", "VRAM,totalMB": 8192, "IORegistryEntryChildren": [amd]}
+        self.assertNotIn(0x1000007c2, macos._pci_parents([list_tree[0], conflict]))
+
     def test_selected_unidentified_intel_gpu_does_not_fall_back_by_name(self):
         c, _ = self.counters({}, {})
         c.select_adapter(Adapter(1, "Intel Iris", macos.VENDOR_INTEL, 0, 0, False))

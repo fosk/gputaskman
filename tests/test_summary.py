@@ -157,6 +157,17 @@ class SummaryTests(unittest.TestCase):
         text = to_text(summarize([snap(0, [proc("python.exe", 8 * GiB, 18465941443603.8)])]))
         self.assertIn("8.00 GB 18465941443603.8%", text)
 
+    def test_integers_too_large_for_a_float_are_not_readings(self):
+        samples = [snap(0, [proc("huge", 10**400, 1), proc("ok", GiB, 1)], used=GiB),
+                   snap(1, used=10**400),
+                   snap(2, used=3 * GiB)]
+        run = summarize(samples)["runs"][0]
+        self.assertEqual(run["metrics"]["vram_used"]["peak"], 3 * GiB)
+        self.assertEqual(run["metrics"]["vram_used"]["readings"], 2)
+        by = {p["name"]: p for p in run["processes"]}
+        self.assertIsNone(by["huge"]["peak_vram_bytes"])
+        self.assertEqual(by["ok"]["peak_vram_bytes"], GiB)
+
     def test_runs_split_at_long_gaps_clock_steps_and_gpu_changes(self):
         taken = [0, 1, 2, 3, 500, 501, 502, 400, 401]
         samples = [snap(t) for t in taken] + [snap(402, gpu="Other")]
@@ -282,6 +293,14 @@ class SummaryTests(unittest.TestCase):
                 main()
             self.assertIn("no gputaskman record snapshots", err.getvalue())
 
+    def test_load_skips_a_line_whose_taken_is_too_large_for_a_float(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(json.dumps(snap(t)) for t in (0, int("9" * 400), 1)) + "\n")
+            samples, skipped = load(path)
+            self.assertEqual(([s["taken"] for s in samples], skipped), ([0, 1], 1))
+
     def test_summary_keeps_complete_utf16_snapshots_before_a_truncated_line(self):
         complete = "\n".join(json.dumps(snap(i)) for i in (0, 1))
         incomplete = json.dumps(snap(2))[:40]
@@ -296,6 +315,14 @@ class SummaryTests(unittest.TestCase):
 
             result = json.loads(out.getvalue())
             self.assertEqual((result["samples"], result["skipped_lines"]), (2, 1))
+
+    def test_out_of_range_taken_falls_back_to_unix_timestamp_in_text(self):
+        for t in (1e20, -1e12):
+            with self.subTest(taken=t):
+                text = to_text(summarize([snap(t, used=GiB)]))
+                self.assertIn(f"{t:.3f} unix", text)
+                self.assertIn("VRAM used peaked at", text)
+                self.assertNotIn(f"{t:.3f} unix ({t:.3f} unix)", text)
 
 
 if __name__ == "__main__":

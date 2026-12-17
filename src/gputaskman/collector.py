@@ -114,11 +114,12 @@ class ProcRow:
                     break
             text = ", ".join(("" if model.has_model_evidence else "path-arg (unproven): ") + name +
                              (f" ({model.kind_label})" if model.kind_hint else "") for model, name in picked)
-            if self.detail.mlx_arg and self.detail.mlx_arg not in [name for _, name in picked]:
-                text = f"{text}, {self.detail.mlx_arg} (launch arg)"
+            extra = [label for label in self.detail.launch_labels() if label not in [name for _, name in picked]]
+            if extra:
+                text += ", " + ", ".join(f"{label} (launch arg)" for label in extra)
             return text
-        if self.detail.mlx_arg:
-            return f"{self.detail.mlx_arg} (launch arg)"
+        if labels := self.detail.launch_labels():
+            return ", ".join(f"{label} (launch arg)" for label in labels)
         if self.detail.candidates:
             return "installed (unproven): " + ", ".join(
                 f"{m.store_name or os.path.basename(m.path)} {gb(m.size)}" +

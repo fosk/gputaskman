@@ -225,6 +225,8 @@ def to_dict(s: Snapshot) -> dict:
         }
         if p.detail.mlx_arg:
             item["mlx_model"] = p.detail.mlx_arg
+        if p.detail.torch_arg:
+            item["torch_model"] = p.detail.torch_arg
         if p.handy:
             item["handy"] = dataclasses.asdict(p.handy)
         if p.llm:
@@ -383,13 +385,14 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                            f"at {p.handy.last_event_local} (runtime-reported history, not current GPU residency)")
         if not p.llm:
             path_args = [m for m in p.detail.models if "path-arg" in m.sources]
-            if path_args or p.detail.mlx_arg:
+            labels = p.detail.launch_labels()
+            if path_args or labels:
                 out.append("")
                 out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
                 for m in path_args:
                     out.append(f"   file: {m.store_name or m.path}  ({gb(m.size)})  evidence: {m.evidence}")
-                if p.detail.mlx_arg:
-                    out.append(f"   launch arg: {p.detail.mlx_arg}")
+                for label in labels:
+                    out.append(f"   launch arg: {label}")
             continue
         out.append("")
         out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
@@ -401,8 +404,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         for f in p.llm.other_files:
             kind = f", {f.kind_label}" if f.kind_label else ""
             out.append(f"   file: {f.store_name or f.path}  ({gb(f.size)}{kind})  evidence: {f.evidence}")
-        if p.detail.mlx_arg:
-            out.append(f"   launch arg: {p.detail.mlx_arg}")
+        for label in p.detail.launch_labels():
+            out.append(f"   launch arg: {label}")
         for seg in p.llm.segments:
             out.append(f"   {gb(seg.bytes):>9}  {seg.label}{'' if seg.exact else ''}")
         if p.llm.server:

@@ -1,4 +1,4 @@
-"""Tests for the AMD ADL OverdriveN fallback (issue #164).
+"""Tests for AMD ADL PMLog and the OverdriveN fallback.
 
 The driver DLL is faked: a Polaris card whose PMLog reports no sensors gets
 temperature, clocks, utilization, fan and power from the OverdriveN APIs,
@@ -188,6 +188,27 @@ class AdlOverdriveNTests(unittest.TestCase):
         self.assertEqual(d.pcie_width, 16)
         self.assertNotIn("caps", self.dll.calls)
         self.assertNotIn("temp", self.dll.calls)
+
+    def test_pmlog_gfx_temperature_without_edge(self):
+        # Windows 11 Radeon 1002:13c0, driver 32.0.21045.26001 (--sensors, issue #24).
+        adl = self._make_adl(_FakeDll(pmlog="ok", pmlog_sensors={
+            1: 600, 2: 3400, 3: 1200, 7: 100, 16: 1240, 17: 14, 18: 11, 19: 0,
+            21: 1235, 23: 54, 28: 49, 29: 55, 30: 25, 31: 20, 35: 0, 40: 3, 41: 16}))
+        d = adl.sample()
+        self.assertEqual((d.temp, d.temp_kind), (49, "GFX"))
+        self.assertEqual(self.dll.calls, ["pmlog"])
+
+    def test_pmlog_temperature_prefers_edge_and_never_substitutes_soc_or_cpu(self):
+        adl = self._make_adl(_FakeDll(pmlog="ok"))
+        for sensors, expected in [
+            ({8: 0, 28: 49}, (0, "")),
+            ({8: -1, 28: 0}, (0, "GFX")),
+            ({28: -1, 29: 55, 32: 60}, (None, "")),
+        ]:
+            with self.subTest(sensors=sensors):
+                self.dll.pmlog_sensors = sensors
+                d = adl.sample()
+                self.assertEqual((d.temp, d.temp_kind), expected)
 
     def test_overdrive_version_7_is_accepted(self):
         # AMD's OverdriveN sample gates on iVersion == 7; the first version

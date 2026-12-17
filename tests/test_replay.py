@@ -13,7 +13,7 @@ from unittest.mock import patch
 from textual.widgets import DataTable, Static
 
 from gputaskman.cli import main
-from gputaskman.replay import (FIXED_INTERVAL, Playback, RecordingError, describe, load_recording,
+from gputaskman.replay import (FIXED_INTERVAL, Playback, RecordingError, _timed, describe, load_recording,
                                peak_memory_index, process_rows)
 
 GiB = 1 << 30
@@ -273,6 +273,14 @@ class PlaybackTests(unittest.TestCase):
         play.restart()
         self.assertFalse(play.playing)
         self.assertIsNone(play.delay())
+
+    def test_timed_playback_rejects_nonfinite_and_boolean_timestamps(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, 10**400):
+            for taken in ([bad, 2.0], [-1.0, bad]):
+                with self.subTest(taken=taken):
+                    with self.assertRaises(ValueError):
+                        Playback(2, taken, timed=True, clock=self.clock)
+                    self.assertFalse(_timed(taken))
 
 
 class PeakTests(unittest.TestCase):

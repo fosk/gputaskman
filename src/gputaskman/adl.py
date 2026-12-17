@@ -22,6 +22,8 @@ _ADL_OK = 0
 _ADL_OVERDRIVE_VERSION_N = 7
 _ADL_OVERDRIVE_VERSION_6 = 6
 _ADL_OVERDRIVE_TEMPERATURE_EDGE = 1
+_PMLOG_TEMPERATURE_EDGE = 8
+_PMLOG_TEMPERATURE_GFX = 28
 _ADL_FAN_SPEED_MODE_PERCENT = 1
 _ODN_GPU_TOTAL_POWER = 0  # ADLODNCurrentPowerType: total board power
 
@@ -160,8 +162,11 @@ class Adl:
             return item.value if item.supported and item.value >= 0 else None
         board_power = sensor(73)
         asic_power = sensor(23)
+        edge = sensor(_PMLOG_TEMPERATURE_EDGE)
+        gfx = sensor(_PMLOG_TEMPERATURE_GFX) if edge is None else None
         return DeviceTelemetry(index=self.index, source="AMD ADL", gfx_clock=sensor(1), mem_clock=sensor(2),
-                               temp=sensor(8), fan=sensor(15), util_gpu=sensor(19),
+                               temp=edge if edge is not None else gfx, temp_kind="GFX" if gfx is not None else "",
+                               fan=sensor(15), util_gpu=sensor(19),
                                power_w=board_power if board_power is not None else asic_power,
                                power_kind="board" if board_power is not None else "ASIC" if asic_power is not None else "",
                                pcie_width=sensor(41))

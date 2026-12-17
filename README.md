@@ -90,7 +90,7 @@ or PowerShell in the extracted folder:
 No Python, uv, CUDA Toolkit, model download, or installation is needed. A supported GPU with a
 current Windows WDDM driver is required. Release builds of `gputaskman.exe` are code-signed with
 Azure Trusted Signing; check with `Get-AuthenticodeSignature .\gputaskman.exe` (releases before
-v0.4.7 are unsigned). There is no installer. Each ZIP includes licenses and a `.zip.sha256`
+v0.5.0 are unsigned). There is no installer. Each ZIP includes licenses and a `.zip.sha256`
 companion file is published for integrity checks.
 
 ## Clone and run
@@ -904,8 +904,9 @@ for AMD GPUs the raw AMD SMI temperature metrics and AMD ADL readings (all suppo
 and the OverdriveN edge reading). Read errors are kept rather than dropped; exception messages and
 local paths are omitted. It is read-only, uses only read APIs gputaskman's collectors already use,
 and includes no process names or serial numbers. Sysfs input/critical files are in milli-C; AMD
-SMI and the ADL PMLog edge value are in C; ADL OverdriveN is in milli-C. Not yet run on AMD
-hardware; the AMD paths are covered by mocks only.
+SMI and ADL PMLog edge (8) and GFX (28) temperatures are in C; ADL OverdriveN is in milli-C.
+A Windows 11 Radeon `1002:13c0` capture (driver 32.0.21045.26001) reported GFX at 49 C and
+SoC at 55 C with no edge sensor. The fallback was tested against that capture, not live hardware.
 Device telemetry is matched to WDDM adapters by PCI location, not display name or enumeration order.
 If a unique match cannot be established, telemetry is unavailable; buffer logs can still span devices,
 so model-buffer attribution across GPUs is not yet reliable. This conservative matching also applies
@@ -962,8 +963,10 @@ configuration or drivers were changed.
 
 AMD adapters can be selected and use the existing Windows GPU process counters; HIP runtime DLLs
 are recognized as runtime evidence. On supported drivers, the AMD Display Library supplied by the
-Windows driver can provide graphics activity, clocks, edge temperature, board or ASIC power, fan
-and PCIe lane count. An optional AMD SMI Python installation is a fallback and may provide graphics
+Windows driver can provide graphics activity, clocks, temperature, board or ASIC power, fan
+and PCIe lane count. When PMLog has no usable edge temperature, gputaskman shows the graphics
+temperature labeled `GFX` (`device.temp_kind` in JSON), never the SoC or CPU temperature.
+An optional AMD SMI Python installation is a fallback and may provide graphics
 activity, edge temperature and socket power. Both require a PCI match to the selected WDDM adapter.
 The SMI library and its native dependencies must be available to the Python environment; it is not
 bundled in the portable build. The RX 9060 XT HIP workload and ADL telemetry have been observed on
@@ -1049,8 +1052,9 @@ model reload often restarts the server under a new PID. A process missing from o
 `not listed`, not zero: it was not running or used too little GPU to be listed. Small numeric
 changes below 16 MB don't make a process appear in the text output on their own. If a measured or
 inferred process memory counter becomes known or unknown, the text shows both readings and `N/A`
-for the change rather than subtracting from zero. `--json` includes all processes and uses `null`
-when a delta can't be calculated.
+for the change rather than subtracting from zero. If any segment of a kind has an invalid byte count,
+that kind's total for the snapshot is unknown, not zero or a partial sum. `--json` includes all processes
+and uses `null` for unknown readings and deltas that can't be calculated.
 
 A PID is not an identity, because both Windows and Linux reuse them. Each process in `--json` carries
 `started_at` (its creation time in Unix seconds, taken from data the monitor already reads). The same
@@ -1268,7 +1272,8 @@ reading is NVML's memory-activity percentage, **not measured bandwidth in GB/s**
 | vLLM | Recognized launch/worker signatures; `/v1/models` identifiers from an own listener or a verified parent, labelled API-reported, never worker residency or memory placement. Running/waiting requests and KV-cache pool usage from `/metrics`, labelled runtime-reported for the server's engine, not per worker, per GPU or GPU memory. Prompt and generation token rates derived from two `/metrics` counter readings (null until then). Fixture-tested, including a real lightweight child process and HTTP listener; live Linux single-GPU and TP hardware **not validated** |
 | Foundry Local | Recognized `foundrylocald` daemon; `/models/loaded` IDs from its own listener, labelled API-reported. No catalog-as-loaded fallback, model byte estimates or per-GPU placement claim. Live-checked with Foundry Local 0.14 on Snapdragon; see below |
 | stable-diffusion.cpp (`--diffusion-model`) | Diffusion, text-encoder and VAE files from launch arguments; no LLM memory breakdown |
-| Hugging Face cache | `models--org--repo` snapshot paths are named `org/repo`. A blob is named the same way when a snapshot symlink lists it as `model.safetensors` (or a numbered shard); the blob file is not read |
+| Hugging Face cache | `models--org--repo` snapshot paths are named `org/repo`. A blob is named the same way when a snapshot symlink lists it as `model.safetensors`, `pytorch_model.bin`, or a numbered shard of either; the blob file is not read |
+| PyTorch | With `libtorch` loaded, a mapped `model.safetensors` or `pytorch_model.bin` (including a numbered shard, or a cache blob named as above) is named from its folder or that repo. On a PyTorch process, or a `torchrun` / `accelerate` command, the last `--model_name_or_path`, `--pretrained_model_name_or_path`, or `--model` that is a repo id or a real path is `cmdline` evidence only for a mapped file it matches. Any other value of that flag is the launch argument alone (`torch_model` in JSON, no size). On a process that is not PyTorch, the name-or-path flags stay path arguments. Live on an M2 Ultra (macOS 26.7.1, torch 2.15.0): a process that mapped `Tiny/model.safetensors` and copied one tensor to MPS had 33,718,272 bytes of measured Metal memory; the 4,194,380-byte file was shown as Tiny, with sources `mapped` and `cmdline`. Repo-id and `torchrun` paths are fixture-tested |
 | MLX | With `libmlx` loaded, or an `mlx_lm` / `mlx_vlm` command, the last `--model` is a launch argument (`mlx_model` in JSON, no size). A mapped `model.safetensors` (including a numbered shard or a cache blob named as above) is named from its folder or that repo, and a matching `--model` is `cmdline` evidence for that file. Live on an M2 Ultra (macOS 26.7.1, mlx 0.32.5, mlx-lm 0.32.2): `mlx_lm.server --model mlx-community/SmolLM-135M-Instruct-4bit` reported 79,331,328 GPU bytes and the launch argument, with `model_files` empty. The mapped-file path is fixture-tested |
 | Other AI runtimes | DLL detection, plus model files installed with the app (marked *not proven loaded*) |
 | Unknown apps / custom server flags | Validated model-like file paths in launch arguments, marked `path-arg` (*not proven loaded*); no runtime tag required |
@@ -1594,7 +1599,7 @@ file paths, but model and process names still require review.
 |---|---|
 | `uv` or `git` is not recognized | Install the prerequisites, then open a new terminal |
 | Empty or incomplete GPU readings | Check the GPU driver and WDDM 2.0+ support in `dxdiag`; use a normal local desktop session |
-| "supports Windows and Linux/WSL only" | macOS is not supported |
+| "supports Windows (WDDM), Linux/WSL ... and macOS (Apple Silicon) only" | The operating system is not supported (for example FreeBSD) |
 | WSL: `Windows host counters: off (WSL interop is disabled)` | Enable `[interop]` in `/etc/wsl.conf`, then `wsl --shutdown`; or accept device-wide numbers |
 | WSL: `starting` for a few seconds | The first Windows counter sample takes about 2.5 s |
 | WSL: `unmatched` | No Windows adapter's usage matched the NVML device; multi-GPU WSL is not validated |
@@ -1696,7 +1701,7 @@ downloads are bundled in this repository.
 
 ## Next
 
-- Model identity for non-GGUF runtimes (ONNX Runtime, PyTorch, TensorRT) beyond installed candidates.
+- Model identity for non-GGUF runtimes (ONNX Runtime, TensorRT) beyond installed candidates.
 - Explicit provenance and availability for every counter and estimate.
 - Reliable multi-GPU matching and per-device model placement.
 - NVIDIA TCC-mode GPUs: per-process load and model breakdowns, which

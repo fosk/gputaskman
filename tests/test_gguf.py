@@ -3,7 +3,7 @@ import struct
 import tempfile
 import unittest
 
-from gputaskman.gguf import _read_cached, merge_split, read_gguf, split_key
+from gputaskman.gguf import GgufInfo, _read_cached, merge_split, read_gguf, split_key
 
 U16, I32, STRING = 2, 5, 8
 
@@ -127,6 +127,12 @@ class GgufWeightTests(GgufFileTestCase):
         self.assertEqual(info.kind, "vision projector")
         self.assertEqual(info.gpu_weight_bytes(), 1536)
 
+
+    def test_parameter_count_moves_up_a_unit_when_rounding_reaches_it(self):
+        for n, label in [(999_400_000, "999M"), (999_600_000, "1.0B"), (1_000_000_000, "1.0B"),
+                         (999_999, "999999"), (7_241_732_096, "7.2B")]:
+            with self.subTest(n=n):
+                self.assertEqual(GgufInfo("m.gguf", 0, 3, n_params=n).params_label, label)
 
 
 def split_meta(no: int, count: int, tensors: int) -> dict:

@@ -129,7 +129,8 @@ class Playback:
         self._mark_speed = 1.0
         if timed:
             previous = None
-            for value in self.taken:
+            for raw in self.taken:
+                value = _number(raw)
                 if value is None or (previous is not None and value <= previous):
                     raise ValueError("recorded timing needs strictly increasing timestamps")
                 previous = value
@@ -720,10 +721,13 @@ def _warnings(problems: list[tuple[int, str]], last_nonblank: int) -> list[str]:
 
 
 def _timed(taken: list[float | None]) -> bool:
-    if len(taken) < 2 or taken[0] is None:
+    if len(taken) < 2:
         return False
-    previous = taken[0]
-    for value in taken[1:]:
+    previous = _number(taken[0])
+    if previous is None:
+        return False
+    for raw in taken[1:]:
+        value = _number(raw)
         if value is None or value <= previous:
             return False
         previous = value
@@ -1025,11 +1029,14 @@ def _model_label(proc: dict) -> str:
                 shown.append(_plain(name))
     else:
         shown.extend(_file_labels(proc))
-    extra = proc.get("mlx_model")
-    if isinstance(extra, str) and extra:
+    for key in ("mlx_model", "torch_model"):
+        extra = proc.get(key)
+        if not isinstance(extra, str) or not extra:
+            continue
         extra = _plain(extra)
-        if extra and extra not in shown:
-            shown.append(f"{extra} (launch arg)")
+        label = f"{extra} (launch arg)"
+        if extra and extra not in shown and label not in shown:
+            shown.append(label)
     return ", ".join(shown)
 
 

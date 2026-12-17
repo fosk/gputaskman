@@ -1064,8 +1064,8 @@ class GpuTaskManager(App):
             for f in v.other_files:
                 kind = f", {f.kind_label}" if f.kind_label else ""
                 out.append(Text(f"file: {f.store_name or f.path}  ({gb(f.size)}, {f.evidence}{kind})", style="grey62"))
-            if r.detail.mlx_arg:
-                out.append(Text(f"launch arg: {r.detail.mlx_arg}", style="grey62"))
+            for label in r.detail.launch_labels():
+                out.append(Text(f"launch arg: {label}", style="grey62"))
             if v.server:
                 sv = v.server
                 st = Text.assemble(("server ", "bold"), (f"{sv.kind} {sv.url}", "cyan"))
@@ -1099,8 +1099,8 @@ class GpuTaskManager(App):
             for m in r.detail.models:
                 kind = f", {m.kind_label}" if m.kind_label else ""
                 out.append(Text(f"file: {m.store_name or m.path}  ({gb(m.size)}, {m.evidence}{kind})", style="magenta"))
-            if r.detail.mlx_arg:
-                out.append(Text(f"launch arg: {r.detail.mlx_arg}", style="grey62"))
+            for label in r.detail.launch_labels():
+                out.append(Text(f"launch arg: {label}", style="grey62"))
             if r.detail.candidates:
                 out.append(Text("No mapped model file was observed. Some runtimes read then close model files. "
                                 "Installed candidates (not proven loaded):", style="grey70"))
