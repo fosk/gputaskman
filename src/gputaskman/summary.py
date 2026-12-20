@@ -89,7 +89,8 @@ def _adapter_conflicts(known: dict, current: dict, sample: dict) -> bool:
 
 
 def split_runs(samples: list[dict]) -> list[list[dict]]:
-    gaps = [b["taken"] - a["taken"] for a, b in zip(samples, samples[1:]) if b["taken"] > a["taken"]]
+    gaps = [g for a, b in zip(samples, samples[1:])
+            if (g := _number(b["taken"] - a["taken"])) is not None and g > 0]
     limit = max(RUN_GAP_MIN, RUN_GAP_FACTOR * statistics.median(gaps)) if gaps else RUN_GAP_MIN
     runs: list[list[dict]] = []
     identities: dict[tuple, dict[int | None, dict]] = {}
@@ -101,8 +102,9 @@ def split_runs(samples: list[dict]) -> list[list[dict]]:
             identity.pop("key", None)  # A Windows LUID alone cannot establish a conflict.
         if "pci" not in identity:
             identity.pop("pci_domain", None)
+        gap = None if prev is None else _number(s["taken"] - prev["taken"])
         if (prev is None or (gpu, backend) != (prev.get("gpu"), prev.get("backend"))
-                or not 0 <= s["taken"] - prev["taken"] <= limit
+                or gap is None or not 0 <= gap <= limit
                 or (identity and any(_adapter_conflicts(known, identity, s)
                                      for keys in identities.values() for known in keys.values()))):
             runs.append([])
@@ -121,11 +123,29 @@ def split_runs(samples: list[dict]) -> list[list[dict]]:
     return runs
 
 
+def _mean(values: list) -> float | None:
+    """Arithmetic mean of finite values without returning inf on intermediate sum overflow."""
+    scale = len(values)
+    try:
+        avg = sum(values) / scale
+    except OverflowError:
+        return None
+    if math.isfinite(avg):
+        return avg
+    try:
+        peak = max(abs(v) for v in values)
+        if not peak:
+            return 0.0
+        return _number((math.fsum(v / peak for v in values) / scale) * peak)
+    except OverflowError:
+        return None
+
+
 def _stats(values: list) -> dict | None:
     vs = [v for v in (_number(x) for x in values) if v is not None]
     if not vs:
         return None
-    return {"avg": sum(vs) / len(vs), "peak": max(vs), "readings": len(vs)}
+    return {"avg": _mean(vs), "peak": max(vs), "readings": len(vs)}
 
 
 def _vram_peak_at(run: list[dict]) -> float | None:
@@ -166,6 +186,11 @@ def _larger_peak(p: dict) -> float | None:
     return max(peaks) if peaks else None
 
 
+def _add_finite(totals: dict[tuple, float | None], key: tuple, value: float) -> None:
+    cur = totals.get(key, 0)
+    totals[key] = _number(cur + value) if cur is not None else None
+
+
 def _processes(run: list[dict]) -> list[dict]:
     """Per (host, name): peaks of measured VRAM and footprint swapped, and peak GPU%, ordered by the larger peak."""
     seen: dict[tuple, int] = {}
@@ -180,28 +205,43 @@ def _processes(run: list[dict]) -> list[dict]:
         for p in s["processes"]:
             if not isinstance(p, dict):
                 continue
-            key = (p.get("host"), p.get("name") or "?")
+            raw_host = p.get("host")
+            host = raw_host if isinstance(raw_host, str) and raw_host else None
+            raw_name = p.get("name")
+            name = raw_name if isinstance(raw_name, str) and raw_name else "?"
+            key = (host, name)
             keys.add(key)
             if (v := _number(p.get("vram_bytes"))) is not None:
-                v_sample[key] = v_sample.get(key, 0) + v
+                _add_finite(v_sample, key, v)
             if (c := _number(p.get("graphics_swapped_bytes"))) is not None:
-                c_sample[key] = c_sample.get(key, 0) + c
+                _add_finite(c_sample, key, c)
             if (g := _number(p.get("gpu_pct"))) is not None:
-                l_sample[key] = l_sample.get(key, 0) + g
+                _add_finite(l_sample, key, g)
         for key in keys:
             seen[key] = seen.get(key, 0) + 1
         for key, v in v_sample.items():
-            vram.setdefault(key, []).append(v)
+            if v is not None:
+                vram.setdefault(key, []).append(v)
         for key, c in c_sample.items():
-            swapped.setdefault(key, []).append(c)
+            if c is not None:
+                swapped.setdefault(key, []).append(c)
         for key, g in l_sample.items():
-            busy.setdefault(key, []).append(g)
+            if g is not None:
+                busy.setdefault(key, []).append(g)
     out = [{"name": name, "host": host, "samples_seen": n,
             "peak_vram_bytes": max(vram.get((host, name), ()), default=None),
             "peak_graphics_swapped_bytes": max(swapped.get((host, name), ()), default=None),
             "peak_gpu_pct": max(busy.get((host, name), ()), default=None)} for (host, name), n in seen.items()]
     out.sort(key=lambda p: ((rank := _larger_peak(p)) is None, -(rank or 0), -(p["peak_gpu_pct"] or 0)))
     return out
+
+
+def _memory_note(run: list[dict]) -> str | None:
+    for s in run:
+        note = s.get("memory_note")
+        if isinstance(note, str) and note:
+            return note
+    return None
 
 
 def summarize_run(run: list[dict]) -> dict:
@@ -217,10 +257,12 @@ def summarize_run(run: list[dict]) -> dict:
     if "power" in metrics and (k := _kind(run, "power_kind", "power_w")):
         metrics["power"]["source"] = k
     total = next((t for t in (_number(s.get("vram_total")) for s in run) if t), None)
+    span = _number(run[-1]["taken"] - run[0]["taken"])
     return {"gpu": run[0].get("gpu"), "backend": run[0].get("backend"),
-            "start": run[0]["taken"], "end": run[-1]["taken"], "seconds": round(run[-1]["taken"] - run[0]["taken"], 1),
+            "start": run[0]["taken"], "end": run[-1]["taken"],
+            "seconds": round(span, 1) if span is not None else None,
             "samples": len(run), "vram_total": total,
-            "memory_note": next((s["memory_note"] for s in run if s.get("memory_note")), None),
+            "memory_note": _memory_note(run),
             "metrics": metrics, "processes": _processes(run)}
 
 
@@ -244,7 +286,9 @@ def _fmt(v, kind: str) -> str:
     return f"{v:.0f} W"
 
 
-def _span(seconds: float) -> str:
+def _span(seconds: float | None) -> str:
+    if _number(seconds) is None:
+        return "n/a"
     m, s = divmod(int(round(seconds)), 60)
     h, m = divmod(m, 60)
     return f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s" if m else f"{s}s"

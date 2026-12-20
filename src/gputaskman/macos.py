@@ -208,29 +208,39 @@ def parse_clients(entries: list | None) -> dict[int, dict[int, int]]:
     return dict(out)
 
 
-def _graphics_categories(process: dict) -> list:
-    return [v for k, v in (process.get("categories") or {}).items() if str(k).endswith("(graphics)")]
-
-
-def graphics_bytes(process: dict) -> int:
-    """footprint JSON: dirty bytes of the categories macOS charges to graphics."""
-    return int(sum(v.get("dirty", 0) for v in _graphics_categories(process) if isinstance(v, dict)))
-
-
-def graphics_swapped(process: dict) -> int | None:
-    """Swapped bytes of those same categories. None if one omits ``swapped``; no categories is a measured 0."""
-    categories = _graphics_categories(process)
+def _graphics_metric(process: dict, field: str) -> int | None:
+    if not isinstance(process, dict):
+        return None
+    raw_categories = process.get("categories")
+    if raw_categories is None:
+        return 0
+    if not isinstance(raw_categories, dict):
+        return None
+    categories = [v for k, v in raw_categories.items() if str(k).endswith("(graphics)")]
     if not categories:
         return 0
     total = 0
     for category in categories:
-        if not isinstance(category, dict) or "swapped" not in category:
+        if not isinstance(category, dict) or field not in category:
             return None
-        swapped = category["swapped"]
-        if isinstance(swapped, bool) or not isinstance(swapped, (int, float)) or not math.isfinite(swapped) or swapped < 0:
+        value = category[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             return None  # not a byte count: unknown, not a partial sum
-        total += int(swapped)
+        total += int(value)
     return total
+
+
+def graphics_bytes(process: dict) -> int | None:
+    """footprint JSON: dirty bytes of the categories macOS charges to graphics.
+
+    None if any graphics category omits ``dirty`` or carries a non-byte value; no categories is a measured 0.
+    """
+    return _graphics_metric(process, "dirty")
+
+
+def graphics_swapped(process: dict) -> int | None:
+    """Swapped bytes of those same categories. None if one omits ``swapped``; no categories is a measured 0."""
+    return _graphics_metric(process, "swapped")
 
 
 def physical_memory() -> int:
@@ -367,9 +377,15 @@ class FootprintPoller:
                     data = json.load(f)
             except (OSError, subprocess.SubprocessError, ValueError):
                 return None
-        for p in data.get("processes") or []:
-            if p.get("pid") == pid:
-                return graphics_bytes(p), graphics_swapped(p)
+        if not isinstance(data, dict):
+            return None
+        processes = data.get("processes")
+        if not isinstance(processes, list):
+            return None
+        for p in processes:
+            if isinstance(p, dict) and p.get("pid") == pid:
+                dirty = graphics_bytes(p)
+                return None if dirty is None else (dirty, graphics_swapped(p))
         return None
 
     def poll_once(self) -> None:

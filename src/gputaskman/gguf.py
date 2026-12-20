@@ -30,6 +30,11 @@ _SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
 # Longest string kept from a header. Keys and tensor names are far shorter, so a longer one is corruption;
 # a longer value (an embedded tokenizer.json, say) is skipped, never read into memory.
 _MAX_STRING = 1 << 20
+_MAX_ARRAY_DEPTH = 8
+
+
+def _pos_int(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 @dataclass
@@ -57,11 +62,14 @@ class GgufInfo:
 
     def meta(self, key: str, default=None):
         arch = self.metadata.get("general.architecture", "")
+        if not isinstance(arch, str):
+            return default
         return self.metadata.get(f"{arch}.{key}", default)
 
     @property
     def arch(self) -> str:
-        return self.metadata.get("general.architecture", "?")
+        arch = self.metadata.get("general.architecture")
+        return arch if isinstance(arch, str) else "?"
 
     @property
     def kind(self) -> str:
@@ -94,16 +102,19 @@ class GgufInfo:
 
     @property
     def name(self) -> str:
-        return self.metadata.get("general.name") or os.path.basename(self.path)
+        name = self.metadata.get("general.name")
+        return name if isinstance(name, str) and name else os.path.basename(self.path)
 
     @property
     def quant(self) -> str:
         ft = self.metadata.get("general.file_type")
-        return FILE_TYPES.get(ft, f"type{ft}") if ft is not None else "?"
+        if isinstance(ft, int) and not isinstance(ft, bool):
+            return FILE_TYPES.get(ft, f"type{ft}")
+        return "?"
 
     @property
     def n_layers(self) -> int:
-        return int(self.meta("block_count", 0) or 0)
+        return _pos_int(self.meta("block_count")) or 0
 
     @property
     def ctx_train(self) -> int | None:
@@ -175,19 +186,29 @@ class GgufInfo:
         L = self.n_layers
         n_head = self.meta("attention.head_count")
         n_kv = self.meta("attention.head_count_kv", n_head)
-        n_embd = self.meta("embedding_length")
+        n_embd = _pos_int(self.meta("embedding_length"))
         if not L or n_kv is None:
             return None
+        for counts in (n_head, n_kv):
+            if isinstance(counts, list) and (len(counts) != L or any(type(h) is not int or h < 0 for h in counts)):
+                return None
         if isinstance(n_head, list):
-            n_head = max(n_head) if n_head else None
+            n_head = max(n_head)
+        else:
+            n_head = _pos_int(n_head)
         head_dim = (n_embd // n_head) if (n_embd and n_head) else None
-        k_len = self.meta("attention.key_length", head_dim)
-        v_len = self.meta("attention.value_length", head_dim)
+        k_len = _pos_int(self.meta("attention.key_length", head_dim))
+        v_len = _pos_int(self.meta("attention.value_length", head_dim))
         if not k_len or not v_len:
             return None
-        per_layer = n_kv if isinstance(n_kv, list) else [n_kv] * L
+        if isinstance(n_kv, list):
+            per_layer = n_kv
+        elif isinstance(n_kv, int) and not isinstance(n_kv, bool) and n_kv >= 0:
+            per_layer = [n_kv] * L
+        else:
+            return None
         recurrent = self.recurrent_layers or [False] * L
-        elems = sum(int(h) * (k_len + v_len) for h, r in zip(per_layer[:L], recurrent) if not r)
+        elems = sum(h * (k_len + v_len) for h, r in zip(per_layer, recurrent) if not r)
         return int(elems * type_bytes)
 
 
@@ -218,7 +239,7 @@ class _Reader:
     def skip_string(self) -> None:
         self.f.seek(self.length(), 1)
 
-    def value(self, vtype: int):
+    def value(self, vtype: int, depth: int = 0):
         if vtype in _SCALARS:
             return self.unpack(_SCALARS[vtype])
         if vtype == _STRING:
@@ -228,6 +249,8 @@ class _Reader:
                 return f"<string[{n} bytes]>"
             return self.read(n).decode("utf-8", "replace")
         if vtype == _ARRAY:
+            if depth >= _MAX_ARRAY_DEPTH:
+                raise ValueError("GGUF array nesting too deep")
             etype = self.unpack("<I")
             n = self.length()
             if etype in _SCALARS:
@@ -242,7 +265,7 @@ class _Reader:
                     self.skip_string()
                 return f"<string[{n}]>"
             for _ in range(n):
-                self.value(etype)
+                self.value(etype, depth + 1)
             return f"<array[{n}]>"
         raise ValueError(f"unknown GGUF value type {vtype}")
 
@@ -281,7 +304,10 @@ def _read_cached(path: str, size: int, mtime: float) -> GgufInfo:
                 for d in dims:
                     n *= d
                 tensors.append((offset, name, n))
-            align = int(info.metadata.get("general.alignment", 32))
+            raw_align = info.metadata.get("general.alignment", 32)
+            align = _pos_int(raw_align)
+            if align is None:
+                raise ValueError(f"invalid general.alignment: {raw_align!r:.40}")
             data_start = (f.tell() + align - 1) // align * align
     except Exception as e:  # noqa: BLE001 - show the problem in the UI rather than crash
         info.error = f"{type(e).__name__}: {e}"

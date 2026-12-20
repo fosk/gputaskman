@@ -23,6 +23,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import DataTable, Footer, Static
 
+from . import diff
 from .dxgi import VENDORS
 from .llm import gb
 from .nvml import format_metric
@@ -131,7 +132,7 @@ class Playback:
             previous = None
             for raw in self.taken:
                 value = _number(raw)
-                if value is None or (previous is not None and value <= previous):
+                if value is None or (previous is not None and (value <= previous or not math.isfinite(value - previous))):
                     raise ValueError("recorded timing needs strictly increasing timestamps")
                 previous = value
 
@@ -351,6 +352,9 @@ def describe(recording: Recording, playback: Playback, snapshot: dict, *, width:
     lines.append(_utilisation_line(snapshot))
     lines.append(_temperature_line(snapshot))
     lines.append(_power_line(snapshot))
+    c2c = _c2c_line(snapshot)
+    if c2c:
+        lines.append(c2c)
     system = _system_line(snapshot)
     if system:
         lines.append(system)
@@ -392,7 +396,7 @@ def process_rows(snapshot: dict) -> tuple[list[tuple[str, str, str, str, str, st
             _shared(snapshot, proc),
             _paged(snapshot, proc),
             _pct(proc.get("gpu_pct")),
-            _note(proc),
+            _note(proc, snapshot),
         ))
     notes = [f"{bad} process row(s) were not objects and are not shown"] if bad else []
     return rows, notes
@@ -728,7 +732,7 @@ def _timed(taken: list[float | None]) -> bool:
         return False
     for raw in taken[1:]:
         value = _number(raw)
-        if value is None or value <= previous:
+        if value is None or value <= previous or not math.isfinite(value - previous):
             return False
         previous = value
     return True
@@ -828,10 +832,12 @@ def _gpu_heading(snapshot: dict) -> str:
     if isinstance(luid, int) and not isinstance(luid, bool):
         parts.append(f"LUID 0x{luid & 0xffffffffffffffff:016x}")
     pci = device.get("pci_bus") if isinstance(device.get("pci_bus"), str) else ""
-    if not pci and isinstance(adapter.get("pci_address"), list) and len(adapter["pci_address"]) == 3:
-        bus, dev, function = adapter["pci_address"]
-        if all(isinstance(part, int) and not isinstance(part, bool) for part in (bus, dev, function)):
-            pci = f"{bus:02x}:{dev:02x}.{function:x}"
+    if not pci:
+        identity = diff.adapter_identity(snapshot)
+        if "pci" in identity:
+            bus, dev, function = identity["pci"]
+            domain = identity.get("pci_domain")
+            pci = (f"{domain:08x}:" if domain else "") + f"{bus:02x}:{dev:02x}.{function:x}"
     if pci:
         parts.append("PCI " + _plain(pci))
     if isinstance(snapshot.get("driver"), str) and snapshot["driver"]:
@@ -898,6 +904,62 @@ def _metric(value, spec: str = "", unit: str = "") -> str:
     return format_metric(number, spec, unit) if number is not None else "N/A"
 
 
+def _numa_bytes(value) -> str:
+    number = _number(value)
+    if number is None or number < 0:
+        return "n/a"
+    return "<1 MB" if 0 < number < 1 << 20 else gb(number)
+
+
+def _numa_nodes(nodes) -> str:
+    parsed = diff.recorded_nodes(nodes)
+    return ", ".join(f"N{node} {_numa_bytes(parsed[node])}" for node in sorted(parsed)) or "n/a"
+
+
+def _c2c_line(snapshot: dict) -> str:
+    c2c = snapshot.get("c2c")
+    if c2c is None:
+        return ""
+    if not isinstance(c2c, dict):
+        return "C2C: n/a"
+    hbm_node = c2c.get("hbm_node")
+    valid_node = isinstance(hbm_node, int) and not isinstance(hbm_node, bool) and hbm_node >= 0
+    status = c2c.get("hbm_status")
+    hbm = (f"HBM on NUMA node N{hbm_node}" if valid_node else
+           "HBM not visible as a NUMA node" if status == "not_exposed" else "HBM NUMA node unknown")
+    reason = _plain(c2c.get("reason"))
+    suffix = f" ({reason})" if reason else ""
+    return f"C2C: CPU capacity {_numa_nodes(c2c.get('cpu_total_bytes'))}   {hbm}{suffix}"
+
+
+def _c2c_note(snapshot: dict) -> str:
+    c2c = snapshot.get("c2c")
+    if not isinstance(c2c, dict):
+        return ""
+    note = "GPU-reachable CPU RAM includes ordinary process memory. /proc/PID/numa_maps cannot show GPU access."
+    if c2c.get("hbm_status") == "online":
+        note += " Mapped HBM may overlap NVML VRAM."
+    return note
+
+
+def _proc_numa(snapshot: dict | None, proc: dict) -> str:
+    c2c = snapshot.get("c2c") if isinstance(snapshot, dict) else None
+    numa = proc.get("numa")
+    if not isinstance(c2c, dict) or proc.get("host") or not isinstance(numa, dict):
+        return ""
+    text = f"NUMA CPU RAM {_numa_nodes(numa.get('cpu_bytes'))}"
+    if c2c.get("hbm_status") == "online":
+        text += f", mapped HBM {_numa_bytes(numa.get('hbm_bytes'))}"
+    reason = _plain(numa.get("reason"))
+    if reason:
+        text += f" ({reason})"
+    taken = _number(snapshot.get("taken")) if isinstance(snapshot, dict) else None
+    sampled = _number(numa.get("sampled_at"))
+    if taken is not None and sampled is not None and taken > sampled:
+        text += f" (cached {taken - sampled:.1f}s ago)"
+    return text
+
+
 def _system_line(snapshot: dict) -> str:
     system = snapshot.get("system")
     if system is None:
@@ -918,6 +980,8 @@ def _system_line(snapshot: dict) -> str:
 def _notes(snapshot: dict) -> list[str]:
     procs = snapshot.get("processes") if isinstance(snapshot.get("processes"), list) else []
     notes = []
+    if c2c_note := _c2c_note(snapshot):
+        notes.append(c2c_note)
     if any(isinstance(proc, dict) and proc.get("vram_inferred_by") == "consistent" for proc in procs):
         notes.append(INFERRED_NOTE)
     if any(isinstance(proc, dict) and _shown_vram(proc) is None
@@ -950,7 +1014,12 @@ def _notes(snapshot: dict) -> list[str]:
 def _pid(proc: dict) -> str:
     host = proc.get("host")
     pid = proc.get("pid")
-    label = "?" if pid is None else str(pid)
+    if isinstance(pid, int) and not isinstance(pid, bool):
+        label = str(pid)
+    elif isinstance(pid, str):
+        label = _plain(pid) or "?"
+    else:
+        label = "?"
     if host == "windows":
         return f"W:{label}"
     if host in ("outside", "nvml"):
@@ -994,7 +1063,7 @@ def _pct(value) -> str:
     return f"{number:.1f}"
 
 
-def _note(proc: dict) -> str:
+def _note(proc: dict, snapshot: dict | None = None) -> str:
     parts = []
     fallback = []
     for key, label in (("wddm_dedicated_usage_bytes", "Dedicated Usage"),
@@ -1010,6 +1079,9 @@ def _note(proc: dict) -> str:
     reason = proc.get("vram_unattributed_reason")
     if isinstance(reason, str) and reason:
         parts.append(_plain(reason))
+    numa = _proc_numa(snapshot, proc)
+    if numa:
+        parts.append(numa)
     label = _model_label(proc)
     if label:
         parts.append(label)

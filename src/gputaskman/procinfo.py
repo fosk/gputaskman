@@ -10,10 +10,12 @@ import stat
 import sys
 import time
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 import psutil
 
 from .gguf import is_gguf, read_gguf
+from .grace import NumaScan
 from .stores import hf_weight_name, store_name
 
 # (tag, library patterns: Windows DLLs, Linux shared objects with the version suffix removed, and macOS
@@ -45,6 +47,11 @@ _RUNTIME_RX = [(tag, re.compile("|".join(fnmatch.translate(p) for p in pats))) f
 MODEL_EXTS = {".gguf", ".ggml", ".safetensors", ".onnx", ".pt", ".pth", ".bin", ".engine", ".plan", ".tflite", ".ckpt"}
 AMBIGUOUS_EXTS = {".bin", ".pt", ".pth", ".ckpt"}  # also used for caches/tiles, so require size or a model store
 SECRET_FLAGS = ("--api-key", "--api-key-file")
+
+
+def is_secret_flag(flag: str) -> bool:
+    """True for secret-bearing CLI flags, including vLLM's underscore spelling."""
+    return flag in SECRET_FLAGS or (flag.startswith("--") and flag.replace("_", "-") in SECRET_FLAGS)
 PATH_ARG_TOKENS = 256
 PATH_ARG_CANDIDATES = 16
 _NOT_MODELS = {".dll", ".exe", ".sys", ".mui", ".ttf", ".ttc", ".otf", ".dat", ".db", ".nls", ".pak", ".mun"}
@@ -75,6 +82,8 @@ MODEL_KINDS = {"LLM": "LLM", "decision model": "decision", "embedding model": "e
 AI_KINDS = {"LLM", "decision", "decision?", "embedding", "speech", "diffusion", "AI", "AI+video"}
 _DECISION_NAME = re.compile(r"(?<![a-z0-9])(?:openjev|laya|julia-1|lev|kev)(?![a-z0-9])", re.I)
 _VLLM_WORKER = re.compile(r"VLLM::(?:EngineCore|Worker(?:_TP[0-9]+)?)")
+_VLLM_PP_WORKER = re.compile(r"VLLM::Worker_PP[0-9]+(?:_TP[0-9]+)?")
+VLLM_PIPELINE_NOTE = "vLLM pipeline worker. API discovery skipped because the title does not identify a server."
 MiB = 1 << 20
 INSTALLED_TTL = 300.0
 _SKIP_DIRS = {"ebwebview", "cache", "code cache", "gpucache", "node_modules", "logs", "crashpad", "locales", "__pycache__"}
@@ -117,6 +126,23 @@ class MappedModel:
         return {"mapped": "in use (mapped)", "cmdline": "launch arg", "api": "reported (api)"}.get(how, how)
 
 
+class VllmRole(StrEnum):
+    """Process signatures, not evidence of model residency or listener ownership."""
+
+    NONE = ""
+    SERVER = "server"
+    WORKER = "worker"
+    PIPELINE_WORKER = "pipeline-worker"
+
+    @property
+    def is_worker(self) -> bool:
+        return self in (VllmRole.WORKER, VllmRole.PIPELINE_WORKER)
+
+    @property
+    def allows_discovery(self) -> bool:
+        return self in (VllmRole.SERVER, VllmRole.WORKER)
+
+
 def _is_diffusion_cmdline(cmd: list[str]) -> bool:
     return any(arg == "--diffusion-model" or arg.startswith("--diffusion-model=") for arg in cmd)
 
@@ -138,6 +164,7 @@ class ProcDetail:
     access_denied: bool = False
     maps_time: float = 0.0  # when memory maps were last scanned
     scan_mem: float = 0.0  # process GPU memory (dedicated + shared) at that scan
+    numa_scan: NumaScan | None = None  # shared across GPUs for this PID and start time
 
     @property
     def is_ai(self) -> bool:
@@ -149,7 +176,7 @@ class ProcDetail:
 
     @property
     def is_diffusion(self) -> bool:
-        return _is_diffusion_cmdline(self.cmdline)
+        return _is_diffusion_cmdline(self.cmdline) and not self.vllm_role.is_worker
 
     def launch_labels(self) -> list[str]:
         labels = []
@@ -163,23 +190,31 @@ class ProcDetail:
         return self.name.lower() in ("foundrylocald.exe", "foundrylocald")
 
     @property
-    def vllm_role(self) -> str:
-        """A process signature, not evidence that a model is resident in this process."""
-        if any(_VLLM_WORKER.fullmatch(s) for s in (self.name, *self.cmdline[:1])):
-            return "worker"
+    def vllm_pipeline_worker(self) -> bool:
+        return self.vllm_role is VllmRole.PIPELINE_WORKER
+
+    @property
+    def vllm_role(self) -> VllmRole:
+        """Worker titles take precedence over an inherited server command line."""
         cmd = self.cmdline
+        if _VLLM_PP_WORKER.fullmatch(self.name) or (cmd and _VLLM_PP_WORKER.fullmatch(cmd[0])):
+            return VllmRole.PIPELINE_WORKER
+        if _VLLM_WORKER.fullmatch(self.name) or (cmd and _VLLM_WORKER.fullmatch(cmd[0])):
+            return VllmRole.WORKER
+        if not cmd:
+            return VllmRole.NONE
         names = [arg.replace("\\", "/").rsplit("/", 1)[-1] for arg in cmd[:2]]
         if len(cmd) >= 2 and names[0] in ("vllm", "vllm.exe") and cmd[1] == "serve":
-            return "server"
-        if names and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", names[0]):
+            return VllmRole.SERVER
+        if re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?(?:\.exe)?", names[0]):
             if len(cmd) >= 3 and names[1] in ("vllm", "vllm.exe") and cmd[2] == "serve":
-                return "server"
+                return VllmRole.SERVER
             args = cmd[1:]
             while args and args[0] in ("-u", "-B", "-E", "-s", "-S", "-I", "-O", "-OO"):
                 args = args[1:]
             if args[:2] == ["-m", "vllm.entrypoints.openai.api_server"]:
-                return "server"
-        return ""
+                return VllmRole.SERVER
+        return VllmRole.NONE
 
     @property
     def vllm_ambiguous(self) -> bool:
@@ -524,7 +559,7 @@ def _models_from_path_args(d: ProcDetail, held: tuple[str, ...] = ()) -> list[Ma
             hide_secret = False
             continue
         key, sep, value = arg.partition("=")
-        if key in SECRET_FLAGS:
+        if is_secret_flag(key):
             hide_secret, skip_next = not sep, False
             continue
         if skip_next:
@@ -807,8 +842,10 @@ class ProcInspector:
             if _is_model_file(ext, size, gg, store):
                 models[file_key(path)] = make_model(path, size, m.rss, gg, "mapped", store)
         d.runtimes = _match_runtimes(dlls)
-        torch_owns = _torch_handles(d.cmdline, "PyTorch" in d.runtimes)
-        for path in _models_from_cmdline(d.cmdline, d.pid, set(_TORCH_FLAGS) if torch_owns else None):
+        # A worker can inherit the server's model arguments. Only its own mappings corroborate files.
+        cmd = [] if d.vllm_role.is_worker else d.cmdline
+        torch_owns = _torch_handles(cmd, "PyTorch" in d.runtimes)
+        for path in _models_from_cmdline(cmd, d.pid, set(_TORCH_FLAGS) if torch_owns else None):
             key = file_key(path)
             if key in models:
                 models[key].add_source("cmdline")
@@ -818,14 +855,15 @@ class ProcInspector:
                 except OSError:
                     continue
                 models[key] = make_model(path, size, None, is_gguf(path), "cmdline")
-        for model in _models_from_path_args(d, _TORCH_FLAGS if torch_owns else ()):
+        hints = _models_from_path_args(d, _TORCH_FLAGS if torch_owns else ()) if cmd else []
+        for model in hints:
             key = file_key(model.path)
             if key in models:
                 models[key].add_source("path-arg")
             else:
                 models[key] = model
-        d.mlx_arg = _apply_mlx(models, d.cmdline, d.pid, "MLX" in d.runtimes)
-        d.torch_arg = _apply_torch(models, d.cmdline, d.pid, "PyTorch" in d.runtimes)
+        d.mlx_arg = _apply_mlx(models, cmd, d.pid, "MLX" in d.runtimes)
+        d.torch_arg = _apply_torch(models, cmd, d.pid, "PyTorch" in d.runtimes)
         d.models = sorted(models.values(), key=lambda m: (not m.has_model_evidence, -m.size))
         ai = any(r in AI_RUNTIMES for r in d.runtimes)
         d.candidates = installed_models(d.exe) if ai and not d.has_model_evidence else []
@@ -860,7 +898,7 @@ def classify(d: ProcDetail, engines: dict[str, float]) -> str:
             return k
     if any(m.has_model_evidence and m.kind_hint == "decision model" for m in d.models):
         return "decision?"
-    if d.vllm_role or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
+    if d.vllm_role is not VllmRole.NONE or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
         return "LLM"
     if d.foundry_local:
         return "AI"

@@ -25,7 +25,8 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from .gguf import GgufInfo, is_gguf, merge_split, read_gguf, split_key
-from .procinfo import SECRET_FLAGS, MappedModel, ProcDetail, file_key, make_model, target_path
+from .procinfo import (VLLM_PIPELINE_NOTE, MappedModel, ProcDetail, VllmRole, file_key,
+                       is_secret_flag, make_model, target_path)
 
 MiB = 1 << 20
 KV_TYPE_BYTES = {"f32": 4, "f16": 2, "bf16": 2, "q8_0": 34 / 32, "q4_0": 18 / 32, "q4_1": 20 / 32,
@@ -86,7 +87,7 @@ def parse_flags(cmd: list[str]) -> dict:
 
 # (?<!\S) lets a match start only at the beginning of a token. Without it, a long run of non-space characters made
 # (\S+) retry from every position and backtrack through the rest of the run, which is quadratic.
-_LLAMA_BUF = re.compile(r"(?<!\S)(\S+)\s+(model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB")
+_LLAMA_BUF = re.compile(r"(?<!\S)(\S+)\s+(model|KV|compute|output|RS|LoRA)\s+buffer size\s*=\s*([\d.]+)\s*MiB")
 _OLLAMA_BUF = re.compile(r'msg="(model weights|kv cache|compute graph)"\s+device=(\S+)\s+size="([\d.]+)\s*(GiB|MiB|KiB|B)"')
 _LOG_TIMESTAMP = re.compile(
     r'^\s*(?:time="?|\[)?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?'
@@ -94,7 +95,7 @@ _LOG_TIMESTAMP = re.compile(
 )
 _UNIT = {"GiB": 1 << 30, "MiB": 1 << 20, "KiB": 1 << 10, "B": 1}
 _KIND = {"model": "weights", "model weights": "weights", "KV": "kv", "kv cache": "kv", "RS": "kv",
-         "compute": "compute", "compute graph": "compute", "output": "compute"}
+         "compute": "compute", "compute graph": "compute", "output": "compute", "LoRA": "lora"}
 
 
 @dataclass
@@ -105,6 +106,11 @@ class LoggedBuffer:
     timestamp: str | None
     timestamp_epoch: float | None
     timestamp_issue: str | None
+    tier: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.tier:
+            self.tier = buffer_tier(self.device)
 
 
 def _log_timestamp(line: str) -> tuple[str | None, float | None, str | None]:
@@ -128,9 +134,25 @@ def _datetime_epoch(value: datetime.datetime) -> float:
     return value.timestamp()
 
 
+def buffer_tier(dev: str) -> str:
+    """Memory tier named by a llama.cpp / Ollama buffer device string.
+
+    'gpu' for device memory (CUDA0, Vulkan0, Metal, ROCm0, ...),
+    'host' for CPU or host-side buffers (CPU, CPU_Mapped, CPU_REPACK, CUDA_Host, Vulkan_Host, MMAP),
+    'remote' for RPC backend buffers (RPC[host:port]), 'unknown' for empty strings.
+    """
+    d = dev.strip().upper()
+    if not d:
+        return "unknown"
+    if d.startswith("RPC"):
+        return "remote"
+    if d.startswith("CPU") or "HOST" in d or d.startswith("MMAP"):
+        return "host"
+    return "gpu"
+
+
 def is_gpu_device(dev: str) -> bool:
-    d = dev.upper()
-    return not (d.startswith("CPU") or "HOST" in d or d.startswith("MMAP"))
+    return buffer_tier(dev) == "gpu"
 
 
 def parse_load_log(path: str) -> list[LoggedBuffer]:
@@ -219,10 +241,10 @@ def redact_cmdline(cmd: list[str]) -> list[str]:
         if hide:
             out.append("***")
             hide = False
-        elif arg in SECRET_FLAGS:
+        elif is_secret_flag(arg):
             out.append(arg)
             hide = True
-        elif "=" in arg and arg.split("=", 1)[0] in SECRET_FLAGS:
+        elif "=" in arg and is_secret_flag(arg.split("=", 1)[0]):
             out.append(arg.split("=", 1)[0] + "=***")
         else:
             out.append(arg)
@@ -721,6 +743,435 @@ class ServerProber:
 # ---------------------------------------------------------------- the breakdown
 
 
+MAX_TENSOR_OVERRIDES = 32
+MAX_OFFLOAD_PARAMS = 32
+
+
+@dataclass
+class TensorOverride:
+    pattern: str
+    buffer_type: str
+    tier: str
+
+
+@dataclass
+class OffloadSettings:
+    """Launch-flag offload configuration (runtime-configured; not measured residency or allocation)."""
+    runtime: str  # "llama.cpp" | "vllm"
+    source: str = "process"  # "process" | "parent"
+    # llama.cpp launch flags
+    n_gpu_layers: int | None = None
+    kv_offload: bool | None = None
+    cpu_moe: bool | None = None
+    n_cpu_moe: int | None = None
+    n_cpu_ffn: int | None = None
+    moe_cache_mib: int | None = None
+    moe_cache_fit: bool | None = None
+    tensor_overrides: list[TensorOverride] = field(default_factory=list)
+    tensor_overrides_truncated: bool = False
+    # vLLM launch flags
+    offload_backend: str | None = None
+    cpu_offload_gb: float | None = None
+    cpu_offload_params: list[str] = field(default_factory=list)
+    offload_group_size: int | None = None
+    offload_num_in_group: int | None = None
+    offload_prefetch_step: int | None = None
+    offload_params: list[str] = field(default_factory=list)
+    kv_offloading_size_gib: float | None = None
+    kv_offloading_backend: str | None = None
+    swap_space_gib: float | None = None
+    config_file_present: bool = False
+
+
+def _parse_nonneg_int(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _parse_nonneg_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
+def _fmt_number(value: float) -> str:
+    return f"{value:g}"
+
+
+def parse_llama_offload(cmd: list[str], *, total_layers: int | None = None) -> OffloadSettings | None:
+    """Parse llama.cpp weight, MoE expert, KV cache, and tensor-override offload flags from a command line.
+
+    Returns None when no offload-relevant flag is present (a normal all-GPU launch stays quiet).
+    Flags are runtime-configured intent, never measured residency.
+    """
+    n_gpu_layers: int | None = None
+    kv_offload: bool | None = None
+    cpu_moe: bool | None = None
+    n_cpu_moe: int | None = None
+    n_cpu_ffn: int | None = None
+    moe_cache_mib: int | None = None
+    moe_cache_fit: bool | None = None
+    overrides: list[TensorOverride] = []
+    truncated = False
+
+    i = 0
+    while i < len(cmd):
+        arg = cmd[i]
+        key, val, inline = arg, None, False
+        if arg.startswith("--") and "=" in arg:
+            key, val = arg.split("=", 1)
+            inline = True
+        if is_secret_flag(key):
+            i += 1 if inline else 2
+            continue
+        if key in ("-cmoe", "--cpu-moe"):
+            cpu_moe = True
+            i += 1
+        elif key == "--moe-cache-fit":
+            moe_cache_fit = True
+            i += 1
+        elif key in ("-nkvo", "--no-kv-offload"):
+            kv_offload = False
+            i += 1
+        elif key in ("-kvo", "--kv-offload"):
+            kv_offload = True
+            i += 1
+        elif key in ("-ngl", "--n-gpu-layers", "--gpu-layers"):
+            if not inline and i + 1 < len(cmd) and (cmd[i + 1] == "-1" or not cmd[i + 1].startswith("-")):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            if val in ("all", "auto", "-1"):
+                n_gpu_layers = -1
+            else:
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None:
+                    n_gpu_layers = parsed
+        elif key in ("-ncmoe", "--n-cpu-moe"):
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            parsed = _parse_nonneg_int(val)
+            if parsed is not None:
+                n_cpu_moe = parsed
+        elif key in ("-ncffn", "--n-cpu-ffn"):
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            parsed = _parse_nonneg_int(val)
+            if parsed is not None:
+                n_cpu_ffn = parsed
+        elif key == "--moe-cache-mib":
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            parsed = _parse_nonneg_int(val)
+            if parsed is not None:
+                moe_cache_mib = parsed
+        elif key in ("-ot", "--override-tensor"):
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            if val:
+                for entry in val.split(","):
+                    pattern, sep, buft = entry.partition("=")
+                    pattern, buft = pattern.strip(), buft.strip()
+                    if not sep or not pattern or not buft:
+                        continue
+                    if len(overrides) < MAX_TENSOR_OVERRIDES:
+                        overrides.append(TensorOverride(pattern, buft, buffer_tier(buft)))
+                    else:
+                        truncated = True
+        else:
+            i += 1
+
+    partial_ngl = (
+        n_gpu_layers == 0
+        or (n_gpu_layers is not None and n_gpu_layers > 0 and total_layers is not None and n_gpu_layers < total_layers)
+    )
+    has_offload = any((
+        cpu_moe is not None,
+        n_cpu_moe is not None,
+        n_cpu_ffn is not None,
+        moe_cache_mib is not None,
+        moe_cache_fit is not None,
+        kv_offload is not None,
+        bool(overrides),
+        partial_ngl,
+    ))
+    if not has_offload:
+        return None
+    return OffloadSettings(
+        runtime="llama.cpp",
+        source="process",
+        n_gpu_layers=n_gpu_layers,
+        kv_offload=kv_offload,
+        cpu_moe=cpu_moe,
+        n_cpu_moe=n_cpu_moe,
+        n_cpu_ffn=n_cpu_ffn,
+        moe_cache_mib=moe_cache_mib,
+        moe_cache_fit=moe_cache_fit,
+        tensor_overrides=overrides,
+        tensor_overrides_truncated=truncated,
+    )
+
+
+def parse_vllm_offload(cmd: list[str], *, source: str = "process") -> OffloadSettings | None:
+    """Parse vLLM weight and KV-cache offload launch flags from a command line.
+
+    Follows vLLM's FlexibleArgumentParser underscore-to-dash mapping and nargs='+' param lists
+    (vllm/engine/arg_utils.py, vllm/config/offload.py, vllm/config/cache.py). Never opens --config.
+    Returns None when no offload-relevant flag is present.
+    """
+    offload_backend: str | None = None
+    cpu_offload_gb: float | None = None
+    cpu_offload_params: list[str] = []
+    offload_group_size: int | None = None
+    offload_num_in_group: int | None = None
+    offload_prefetch_step: int | None = None
+    offload_params: list[str] = []
+    kv_offloading_size_gib: float | None = None
+    kv_offloading_backend: str | None = None
+    swap_space_gib: float | None = None
+    config_file_present = False
+
+    i = 0
+    while i < len(cmd):
+        arg = cmd[i]
+        flag, sep, val = arg.partition("=")
+        inline = bool(sep)
+        norm = flag.replace("_", "-") if flag.startswith("--") else flag
+        if is_secret_flag(flag):
+            i += 1 if inline else 2
+            continue
+        if norm == "--config":
+            config_file_present = True
+            i += 1 if inline else 2
+            continue
+        if norm in ("--cpu-offload-params", "--offload-params"):
+            items: list[str] = []
+            if inline:
+                if val.strip():
+                    items.append(val.strip())
+                i += 1
+            else:
+                i += 1
+                while i < len(cmd) and not cmd[i].startswith("-"):
+                    token = cmd[i].strip()
+                    if token and len(items) < MAX_OFFLOAD_PARAMS:
+                        items.append(token)
+                    i += 1
+            if items:
+                if norm == "--cpu-offload-params":
+                    cpu_offload_params = items[:MAX_OFFLOAD_PARAMS]
+                else:
+                    offload_params = items[:MAX_OFFLOAD_PARAMS]
+            continue
+        if norm in ("--offload-backend", "--cpu-offload-gb", "--offload-group-size",
+                    "--offload-num-in-group", "--offload-prefetch-step",
+                    "--kv-offloading-size", "--kv-offloading-backend", "--swap-space"):
+            if not inline:
+                if i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                    val = cmd[i + 1]
+                    i += 2
+                else:
+                    val = None
+                    i += 1
+            else:
+                i += 1
+            if norm == "--offload-backend":
+                if val and val.strip():
+                    offload_backend = val.strip().lower()
+            elif norm == "--cpu-offload-gb":
+                parsed = _parse_nonneg_float(val)
+                if parsed is not None:
+                    cpu_offload_gb = parsed
+            elif norm == "--offload-group-size":
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None:
+                    offload_group_size = parsed
+            elif norm == "--offload-num-in-group":
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None and parsed >= 1:
+                    offload_num_in_group = parsed
+            elif norm == "--offload-prefetch-step":
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None:
+                    offload_prefetch_step = parsed
+            elif norm == "--kv-offloading-size":
+                parsed = _parse_nonneg_float(val)
+                if parsed is not None:
+                    kv_offloading_size_gib = parsed
+            elif norm == "--kv-offloading-backend":
+                if val and val.strip():
+                    kv_offloading_backend = val.strip().lower()
+            elif norm == "--swap-space":
+                parsed = _parse_nonneg_float(val)
+                if parsed is not None:
+                    swap_space_gib = parsed
+            continue
+        i += 1
+
+    has_offload = any((
+        offload_backend is not None,
+        cpu_offload_gb is not None,
+        bool(cpu_offload_params),
+        offload_group_size is not None,
+        offload_num_in_group is not None,
+        offload_prefetch_step is not None,
+        bool(offload_params),
+        kv_offloading_size_gib is not None,
+        kv_offloading_backend is not None,
+        swap_space_gib is not None,
+    ))
+    if not has_offload:
+        return None
+    return OffloadSettings(
+        runtime="vllm",
+        source=source,
+        offload_backend=offload_backend,
+        cpu_offload_gb=cpu_offload_gb,
+        cpu_offload_params=cpu_offload_params,
+        offload_group_size=offload_group_size,
+        offload_num_in_group=offload_num_in_group,
+        offload_prefetch_step=offload_prefetch_step,
+        offload_params=offload_params,
+        kv_offloading_size_gib=kv_offloading_size_gib,
+        kv_offloading_backend=kv_offloading_backend,
+        swap_space_gib=swap_space_gib,
+        config_file_present=config_file_present,
+    )
+
+
+def offload_dict(offload: OffloadSettings | None) -> dict | None:
+    """Serialize OffloadSettings to JSON with runtime-specific keys and explicit provenance."""
+    if offload is None:
+        return None
+    base: dict = {
+        "runtime": offload.runtime,
+        "source": offload.source,
+        "provenance": "runtime-configured",
+    }
+    if offload.runtime == "llama.cpp":
+        base.update({
+            "n_gpu_layers": offload.n_gpu_layers,
+            "kv_offload": offload.kv_offload,
+            "cpu_moe": offload.cpu_moe,
+            "n_cpu_moe": offload.n_cpu_moe,
+            "n_cpu_ffn": offload.n_cpu_ffn,
+            "moe_cache_mib": offload.moe_cache_mib,
+            "moe_cache_fit": offload.moe_cache_fit,
+            "tensor_overrides": [
+                {"pattern": o.pattern, "buffer_type": o.buffer_type, "tier": o.tier}
+                for o in offload.tensor_overrides
+            ],
+            "tensor_overrides_truncated": offload.tensor_overrides_truncated,
+        })
+        return base
+    base.update({
+        "offload_backend": offload.offload_backend,
+        "cpu_offload_gb": offload.cpu_offload_gb,
+        "cpu_offload_params": list(offload.cpu_offload_params),
+        "offload_group_size": offload.offload_group_size,
+        "offload_num_in_group": offload.offload_num_in_group,
+        "offload_prefetch_step": offload.offload_prefetch_step,
+        "offload_params": list(offload.offload_params),
+        "kv_offloading_size_gib": offload.kv_offloading_size_gib,
+        "kv_offloading_backend": offload.kv_offloading_backend,
+        "swap_space_gib": offload.swap_space_gib,
+        "config_file_present": offload.config_file_present,
+    })
+    return base
+
+
+def offload_text(offload: OffloadSettings | None) -> str | None:
+    """One runtime-configured offload summary line, or None when no offload settings are configured."""
+    if offload is None:
+        return None
+    parts: list[str] = []
+    if offload.runtime == "llama.cpp":
+        if offload.n_gpu_layers is not None:
+            parts.append("all GPU layers" if offload.n_gpu_layers < 0 else f"{offload.n_gpu_layers} GPU layers")
+        if offload.cpu_moe:
+            parts.append("MoE experts on CPU (all)")
+        if offload.n_cpu_moe is not None:
+            parts.append(f"first {offload.n_cpu_moe} layers MoE experts on CPU")
+        if offload.n_cpu_ffn is not None:
+            parts.append(f"first {offload.n_cpu_ffn} layers dense FFN on CPU")
+        if offload.moe_cache_mib is not None:
+            parts.append(f"MoE GPU cache {offload.moe_cache_mib} MiB")
+        if offload.moe_cache_fit:
+            parts.append("MoE cache auto-fit")
+        if offload.kv_offload is False:
+            parts.append("KV cache on CPU (--no-kv-offload)")
+        elif offload.kv_offload is True:
+            parts.append("KV offload enabled")
+        if offload.tensor_overrides:
+            shown = ", ".join(f"{o.pattern}={o.buffer_type} [{o.tier}]" for o in offload.tensor_overrides[:4])
+            more = len(offload.tensor_overrides) - 4
+            if more > 0 or offload.tensor_overrides_truncated:
+                shown += f" (+{more} more)" if more > 0 and not offload.tensor_overrides_truncated else " (+more)"
+            parts.append(f"overrides {shown}")
+    else:
+        if offload.offload_backend:
+            parts.append(f"backend {offload.offload_backend}")
+        if offload.cpu_offload_gb is not None:
+            detail = f" (params: {', '.join(offload.cpu_offload_params)})" if offload.cpu_offload_params else ""
+            parts.append(f"CPU weight offload {_fmt_number(offload.cpu_offload_gb)} GiB/GPU{detail}")
+        elif offload.cpu_offload_params:
+            parts.append(f"UVA offload params {', '.join(offload.cpu_offload_params)}")
+        if offload.offload_group_size is not None:
+            details = []
+            if offload.offload_num_in_group is not None:
+                details.append(f"{offload.offload_num_in_group}/group")
+            if offload.offload_prefetch_step is not None:
+                details.append(f"prefetch {offload.offload_prefetch_step}")
+            if offload.offload_params:
+                details.append(f"params: {', '.join(offload.offload_params)}")
+            suffix = f" ({', '.join(details)})" if details else ""
+            parts.append(f"prefetch group {offload.offload_group_size} layers{suffix}")
+        elif offload.offload_num_in_group is not None or offload.offload_prefetch_step is not None or offload.offload_params:
+            details = []
+            if offload.offload_num_in_group is not None:
+                details.append(f"{offload.offload_num_in_group}/group")
+            if offload.offload_prefetch_step is not None:
+                details.append(f"prefetch {offload.offload_prefetch_step}")
+            if offload.offload_params:
+                details.append(f"params: {', '.join(offload.offload_params)}")
+            parts.append(f"prefetch offload ({', '.join(details)})")
+        if offload.kv_offloading_size_gib is not None:
+            backend = f" ({offload.kv_offloading_backend})" if offload.kv_offloading_backend else ""
+            parts.append(f"KV offload {_fmt_number(offload.kv_offloading_size_gib)} GiB total{backend}")
+        elif offload.kv_offloading_backend:
+            parts.append(f"KV offload backend {offload.kv_offloading_backend}")
+        if offload.swap_space_gib is not None:
+            parts.append(f"KV swap space {_fmt_number(offload.swap_space_gib)} GiB/GPU")
+        if offload.config_file_present:
+            parts.append("--config file not read")
+    if not parts:
+        return None
+    where = "parent process launch flags" if offload.source == "parent" else "launch flags"
+    return f"Offload settings (runtime-configured, {where}; not measured residency): {', '.join(parts)}"
+
+
 @dataclass
 class Segment:
     label: str
@@ -737,6 +1188,7 @@ class LlmView:
     source_files: list[list[str]] = field(default_factory=list)
     other_files: list[MappedModel] = field(default_factory=list)
     flags: dict = field(default_factory=dict)
+    offload: OffloadSettings | None = None
     server: ServerInfo | None = None
     host: ServerInfo | None = None  # managing front-end (Ollama / LM Studio) when the runner has its own server
     server_source: str | None = None  # process | parent; an API report, not proof of worker residency
@@ -811,7 +1263,7 @@ def log_buffer_text(record: LoggedBuffer, process_start: float) -> str:
         elif record.timestamp_epoch < process_start - 5:
             when += " (predates this process)"
     size = f"{record.bytes / MiB:.2f}".rstrip("0").rstrip(".") + " MiB" if record.bytes >= MiB else f"{record.bytes} B"
-    return f"{record.device} {record.kind}: {size} at {when}"
+    return f"[{record.tier}] {record.device} {record.kind}: {size} at {when}"
 
 
 # Files loaded beside a model; the PLE table is an input embedding that llama.cpp keeps on the CPU.
@@ -862,13 +1314,19 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                log_path: str | None = None, host: ServerInfo | None = None, attributed: bool = True,
                server_source: str | None = None, other_gpu_vram: float = 0, other_gpus: int = 0,
                unread_gpus: int = 0, unknown_gpus: int = 0, vram_free: float | None = None,
-               vram_total: float | None = None) -> LlmView:
+               vram_total: float | None = None, parent_cmdline: list[str] | None = None) -> LlmView:
     """The breakdown of `vram`, this process's memory on one GPU. `other_gpu_vram` is what the same process
     holds (measured) on `other_gpus` other GPUs: a model split across GPUs is compared with all of it.
     `unread_gpus` other GPUs were not read, and on `unknown_gpus` others the process is listed with VRAM
     that is not measured, so what the process holds there is unknown.
     `vram_free` and `vram_total` describe the GPU; unknown free VRAM keeps shared memory flagged."""
-    v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
+    role = d.vllm_role
+    # Workers can inherit the launcher's arguments. They aren't worker-local llama.cpp settings.
+    if role.is_worker:
+        flags, log_path = {}, None
+    else:
+        flags = parse_flags(d.cmdline)
+    v = LlmView(flags=flags, server=server, host=host,
                 server_source=(server_source or "process") if server else None)
     if server and server.kind == "llama-server" and (note := sleep_note(server)):
         v.notes.append(note)
@@ -893,7 +1351,9 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.notes.append("Foundry Local API reports loaded model IDs from this process's own listener, "
                        "not per-model GPU placement, weights or KV-cache bytes. "
                        "The loaded list can include CPU and NPU models.")
-    elif d.vllm_role and not server:
+    elif role is VllmRole.PIPELINE_WORKER and not server:
+        v.notes.append(VLLM_PIPELINE_NOTE)
+    elif role is not VllmRole.NONE and not server:
         v.notes.append("vLLM process signature only; no unambiguous local API association was established.")
     elif d.foundry_local and not server:
         v.notes.append("Foundry Local daemon signature only; no unambiguous loaded-model API report is available.")
@@ -952,6 +1412,23 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.log_source = log_path if v.log else None
 
     main = next((g for g in v.models if g.kind == "LLM" and g.n_layers), None)  # only causal LLMs grow a KV cache
+    if role is VllmRole.SERVER or (role is VllmRole.NONE and server and server.kind == "vllm"):
+        v.offload = parse_vllm_offload(d.cmdline, source="process")
+    elif role is VllmRole.WORKER and parent_cmdline:
+        v.offload = parse_vllm_offload(parent_cmdline, source="parent")
+    elif role is VllmRole.NONE:
+        v.offload = parse_llama_offload(d.cmdline, total_layers=main.n_layers if main and main.n_layers else None)
+    if v.offload and v.offload.runtime == "vllm":
+        if v.offload.source == "parent":
+            v.notes.append("vLLM offload settings come from the verified parent server's launch flags, "
+                           "not per-worker or measured memory placement.")
+        if v.offload.config_file_present:
+            v.notes.append("vLLM launch includes --config; additional offload settings inside that file are not read.")
+    elif v.offload and v.offload.runtime == "llama.cpp":
+        if (v.offload.cpu_moe or v.offload.n_cpu_moe or v.offload.n_cpu_ffn
+                or any(o.tier == "host" for o in v.offload.tensor_overrides)):
+            v.notes.append("Launch flags place some weights or MoE experts on host memory (runtime-configured); "
+                           "GGUF GPU weight estimates may overstate VRAM used.")
     ctk = str(v.flags.get("ctk", "f16")).lower()
     ctv = str(v.flags.get("ctv", "f16")).lower()
     v.kv_type = ctk if ctk == ctv else f"K {ctk}/V {ctv}"
@@ -1005,7 +1482,11 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     if unknown_gpus and (short or v.spread or v.placement_unknown):
         v.notes.append(f"This process's VRAM on {unknown_gpus} other GPU{'s' if unknown_gpus > 1 else ''} is not "
                        f"measured (the driver hides it, or its owner is not proven), so it is unknown, not zero{left_out}.")
-    kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
+    kv_on_cpu = bool(v.offload and v.offload.runtime == "llama.cpp" and v.offload.kv_offload is False)
+    kv = 0 if kv_on_cpu else (v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0)
+    if kv_on_cpu:
+        v.notes.append("KV cache offload disabled (--no-kv-offload): KV cache is configured for host/CPU memory, "
+                       "so it is left out of this GPU's VRAM estimate.")
     share = ", this GPU's share" if v.spread else ""
     if v.placement_unknown:
         weights = kv = 0
@@ -1038,6 +1519,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
             v.segments.append(Segment("compute buffers + runtime", rest, "runtime"))
     elif rest > 0 and no_kv:
         v.segments.append(Segment("compute buffers + runtime", rest, "runtime"))
+    elif rest > 0 and kv_on_cpu:
+        v.segments.append(Segment("compute + runtime (KV offload off)", rest, "unknown"))
     elif rest > 0:
         v.segments.append(Segment("KV cache + compute + runtime", rest, "unknown"))
 

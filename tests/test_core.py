@@ -26,7 +26,7 @@ from textual.widgets import Footer, Select, Static
 from gputaskman import amdsmi
 from gputaskman.amdsmi import AmdSmi, _read_vram_bytes
 from gputaskman.adl import Adl, _Metrics
-from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_bar
+from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_bar, vram_tail
 from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
@@ -35,9 +35,10 @@ from gputaskman.dxgi import Adapter
 from gputaskman.gguf import GgufInfo, merge_split, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
 from gputaskman.host import HostSample
-from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, gb, is_gpu_device,
-                            llama_server_models, lmstudio_models, ollama_models, parse_flags, parse_load_log,
-                            probe_server, redact_cmdline)
+from gputaskman.llm import (MAX_TENSOR_OVERRIDES, LlmView, LoggedBuffer, ServerInfo, ServerProber, TensorOverride,
+                            _get, api_key, buffer_tier, build_view, gb, is_gpu_device, llama_server_models,
+                            lmstudio_models, log_buffer_text, offload_text, ollama_models, parse_flags,
+                            parse_llama_offload, parse_load_log, probe_server, redact_cmdline)
 from gputaskman.nvml import NvDevice, Nvml
 from gputaskman.pdh import AdapterGpu, GpuCounters, ProcGpu
 from gputaskman.procinfo import (AI_KINDS, AMBIGUOUS_EXTS, MODEL_EXTS, PATH_ARG_CANDIDATES, PATH_ARG_TOKENS,
@@ -479,9 +480,19 @@ class DeviceSelectionTests(unittest.TestCase):
 
         other = Adapter(2, "RTX", 0x10DE, 16 * GiB, 0, False, (6, 0, 0))
         self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu, other]))
-        # TCC remains eligible in the existing DXGI pairing path, so stay conservative.
+        # Full PCI locations also disambiguate TCC devices in another domain.
         compute.driver_model = nv_compute.driver_model = "TCC"
-        self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu]))
+        self.assertIs(select_nv_device(gpu, devices, 0, [compute, gpu]), nv_gpu)
+
+    @patch("gputaskman.collector.sys.platform", "win32")
+    def test_dxgi_listed_mcdm_requires_a_unique_full_pci_match(self):
+        gpu = Adapter(11, "GB300", 0x10DE, 256 * GiB, 0, False, (0x401, 0, 0))
+        mcdm = NvDevice(index=1, pci_bus="00000004:01:00.0", driver_model="MCDM")
+        peer = NvDevice(index=0, pci_bus="00000000:01:00.0", driver_model="WDDM")
+        self.assertIs(select_nv_device(gpu, [peer, mcdm], 0, [gpu]), mcdm)
+        self.assertIsNone(select_nv_device(gpu, [peer], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm, mcdm], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm], 0, [gpu, gpu]))
 
 
 class MemoryTests(unittest.TestCase):
@@ -832,6 +843,41 @@ class MemoryTests(unittest.TestCase):
         self.assertIsNone(row["wddm_dedicated_usage_bytes"])
         self.assertEqual(row["gpu_pct"], 10)
         self.assertIsNone(row["paged_out_bytes"])
+
+    def test_invalid_windows_memory_values_do_not_mask_other_counters(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        luid = "luid_0x0_0x1_phys_0"
+        pid = "pid_42_" + luid
+        data = {"dedicated": [(pid, float("nan"))], "shared": [(pid, 0)], "committed": [(pid, -1)],
+                "a_dedicated": [(luid, 0)], "a_shared": [(luid, float("inf"))]}
+        with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
+                patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+            processes, adapters = counters.sample()
+        self.assertEqual(processes[1][42].available, {"shared"})
+        self.assertEqual(adapters[1], AdapterGpu(dedicated=0))
+
+    def test_invalid_windows_memory_instance_invalidates_only_its_sum(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        luid = "luid_0x0_0x1_phys_0"
+        pid = "pid_42_" + luid
+        data = {"dedicated": [(pid, GiB), (pid, float("nan")), ("pid_43_" + luid, 0)],
+                "shared": [(pid, 0)], "committed": [(pid, -1), (pid, GiB)],
+                "a_dedicated": [(luid, GiB), (luid[:-1] + "1", -1)], "a_shared": [(luid, 0)]}
+        for fallback in (set(), {"dedicated", "shared"}):
+            counters.fallback_counters = fallback
+            with self.subTest(fallback=fallback), patch.object(counters, "_read", side_effect=lambda k: data.get(k, [])), \
+                    patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+                processes, adapters = counters.sample()
+                gpu = processes[1][42]
+                self.assertEqual(gpu.available, set() if fallback else {"shared"})
+                self.assertIsNone(gpu.shown_vram)
+                self.assertIsNone(gpu.wddm_dedicated_usage)
+                self.assertEqual(gpu.wddm_shared_usage if fallback else gpu.shared, 0)
+                peer = processes[1][43]
+                self.assertEqual(peer.wddm_dedicated_usage if fallback else peer.shown_vram, 0)
+                self.assertEqual(adapters[1], AdapterGpu(shared=0))
 
     def test_invalid_engine_counter_makes_process_unknown_but_keeps_ordinary_overshoot(self):
         counters = GpuCounters.__new__(GpuCounters)
@@ -1474,7 +1520,7 @@ class PathArgumentTests(unittest.TestCase):
 
     def test_known_model_operands_and_secrets_are_not_fallback_candidates(self):
         for flag in ("-m", "--model", "--mmproj", "-md", "--model-draft", "--lora",
-                     "--api-key", "--api-key-file"):
+                     "--api-key", "--api-key-file", "--api_key", "--api_key_file"):
             for args in ([flag, self.path], [f"{flag}={self.path}"]):
                 with self.subTest(args=args), patch("gputaskman.procinfo.os.stat") as probe:
                     self.assertEqual(_models_from_path_args(self.detail(*args)), [])
@@ -2300,6 +2346,27 @@ class SharedMemoryPressureTests(unittest.TestCase):
         s.nv = SimpleNamespace(source="NVML", mem_free=5 * GiB)
         self.assertEqual(s.vram_free, 5 * GiB)
 
+    def test_c2c_keeps_local_budget_peer_and_counter_requirements(self):
+        c = two_gpu_llama_collector()
+        c.adapter = c.adapters[0] = TccAdapter(123, "Compute", 0x10de, 32 * GiB, 0, False,
+                                              (6, 0, 0), 9, "MCDM")
+        c.adapter.luid = 1
+        nv = NvDevice(index=1, pci_bus="00000009:06:00.0", driver_model="MCDM")
+        c.nvml = Mock(ok=True, driver="", cuda_version="")
+        c.nvml.sample.return_value = [nv]
+        c.nvml.c2c_enabled.return_value = True
+        with patch("gputaskman.collector.BACKEND", "wddm"), patch("sys.platform", "win32"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            s = c.sample()
+            self.assertEqual(view.call_args.args[1:3], (25 * GiB, 0))
+            self.assertEqual(view.call_args.kwargs["other_gpu_vram"], 26 * GiB)
+            self.assertEqual(view.call_args.kwargs["unknown_gpus"], 1)
+            self.assertEqual(vram_tail(s), (7 * GiB, 2 * GiB))
+            view.reset_mock()
+            c.counters.sample.return_value[0][1][7].available.discard("shared")
+            c.sample()
+            view.assert_not_called()
+
     def test_collector_passes_free_vram_of_the_shown_gpu(self):
         with patch("gputaskman.collector.BACKEND", "wddm"), \
                 patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
@@ -2476,6 +2543,27 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(store_name(str(Path(root, "blobs", f"sha256-{digest}"))), "mixed:latest")
             self.assertEqual(set(ollama_names(root)), {digest})
 
+    def test_lmstudio_dirs_ignores_non_string_or_blank_downloads_folder(self):
+        import gputaskman.stores as stores
+
+        for bad in (123, True, ["not", "a", "path"], {"path": "/models"}, "   "):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as home:
+                settings = Path(home, ".lmstudio", "settings.json")
+                settings.parent.mkdir(parents=True)
+                settings.write_text(json.dumps({"downloadsFolder": bad}), encoding="utf-8")
+                with patch("os.path.expanduser", return_value=home), patch.object(stores, "_lms_cache", None):
+                    dirs = stores.lmstudio_dirs()
+                expected = [
+                    os.path.normcase(os.path.abspath(os.path.join(home, ".lmstudio", "models"))),
+                    os.path.normcase(os.path.abspath(os.path.join(home, ".cache", "lm-studio", "models"))),
+                ]
+                self.assertEqual(dirs, expected)
+
+    def test_store_name_matches_filesystem_root_lmstudio_dir(self):
+        fs_root = os.path.abspath(os.sep)
+        path = os.path.join(fs_root, "lmstudio-community", "Qwen3-GGUF", "Qwen3-Q4_K_M.gguf")
+        self.assertEqual(store_name(path, [os.path.normcase(fs_root)]), "lmstudio-community/Qwen3-GGUF")
+
     def test_runtime_api_normalization(self):
         v1 = {"models": [
             {"type": "decision", "key": "laya", "decision_type": "laya", "quantization": {"name": "Q8_0"},
@@ -2573,6 +2661,10 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(api_key(["llama-server", "--api-key-file", path, "--api-key", "abc"]), "abc")
         self.assertEqual(redact_cmdline(["llama-server", "--api-key", "abc", "--api-key-file=/k", "--port", "8080"]),
                          ["llama-server", "--api-key", "***", "--api-key-file=***", "--port", "8080"])
+        self.assertEqual(redact_cmdline(["vllm", "serve", "m", "--api_key", "abc", "--api_key=def",
+                                         "--api_key_file", "/k1", "--api_key_file=/k2"]),
+                         ["vllm", "serve", "m", "--api_key", "***", "--api_key=***",
+                          "--api_key_file", "***", "--api_key_file=***"])
         self.assertNotIn("api_key", str(parse_flags(["--api-key", "abc"])))
 
     def test_llama_server_with_api_key(self):
@@ -2908,9 +3000,11 @@ class IdentityTests(unittest.TestCase):
         self.assertFalse(any("Vulkan0" in s.label for s in view.segments))
         s = snapshot()
         s.procs[0] = ProcRow(detail.pid, detail.name, classify(detail, {}), ProcGpu(dedicated=20 * MiB), detail, view)
-        event = to_dict(s)["processes"][0]["llm"]["log_history"][0]
-        self.assertEqual(event, {"device": "Vulkan0", "kind": "weights", "bytes": 10 * MiB,
-                                 "timestamp": "2026-01-02T10:00:00Z", "timestamp_issue": None})
+        history = to_dict(s)["processes"][0]["llm"]["log_history"]
+        self.assertEqual(history[0], {"device": "Vulkan0", "tier": "gpu", "kind": "weights", "bytes": 10 * MiB,
+                                      "timestamp": "2026-01-02T10:00:00Z", "timestamp_issue": None})
+        self.assertEqual(history[1], {"device": "Vulkan_Host", "tier": "host", "kind": "weights", "bytes": 3 * MiB,
+                                      "timestamp": "2026-01-02T10:00:01Z", "timestamp_issue": None})
 
     def test_untimestamped_load_log_is_not_attributed_to_current_process(self):
         detail = ProcDetail(5, "llama-server.exe",
@@ -3170,10 +3264,11 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("not of GPU memory", text)
 
     async def test_shared_memory_is_red_only_when_vram_is_nearly_full(self):
-        for used, red in ((10 * GiB, False), (15 * GiB, True)):  # 6 GiB or 1 GiB free of 16 GiB
-            with self.subTest(used=used), patch.object(GpuTaskManager, "poll"):
+        for used, c2c, red in ((10 * GiB, None, False), (15 * GiB, False, True), (15 * GiB, True, False)):
+            with self.subTest(used=used, c2c=c2c), patch.object(GpuTaskManager, "poll"):
                 snap = snapshot()
                 snap.vram_used = used
+                snap.c2c_enabled, snap.shared_is_spill = c2c, not c2c
                 app = GpuTaskManager()
                 app.selected_key = "10"
                 async with app.run_test(size=(180, 50)) as pilot:
@@ -3182,6 +3277,10 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                     cell = app.query_one("#procs").get_cell("10", "Shared")
                     header = app.query_one("#inspector", Static).content.renderables[0]
                     self.assertEqual(cell.plain, "1.00 GB")
+                    if c2c:
+                        output = io.StringIO()
+                        Console(file=output, width=180).print(app.render_device(snap))
+                        self.assertIn("NVLink-C2C", output.getvalue())
                     self.assertEqual(cell.style == "bold red", red)
                     self.assertEqual(any(span.style == "bold red" for span in header.spans), red)
 
@@ -4579,4 +4678,162 @@ class FormatMetricTests(unittest.TestCase):
         self.assertEqual(format_metric(98.06775140236023, ".1f", "%"), "98.1%")  # caller asked for a decimal
         self.assertEqual(format_metric(3, unit="C"), "3C")  # int stays int
         self.assertEqual(format_metric(None), "N/A")
+
+
+class BufferTierAndLlamaOffloadTests(unittest.TestCase):
+    def test_buffer_tier_classifies_gpu_host_remote_and_unknown(self):
+        for dev in ("CUDA0", "CUDA1", "Vulkan0", "ROCm0", "HIP0", "Metal", "Metal0_Mapped", "SYCL0", "CANN0"):
+            with self.subTest(gpu=dev):
+                self.assertEqual(buffer_tier(dev), "gpu")
+                self.assertTrue(is_gpu_device(dev))
+        for dev in ("CPU", "CPU_Mapped", "CPU_REPACK", "CPU_AARCH64", "CUDA_Host", "Vulkan_Host",
+                    "ROCm_Host", "HIP_Host", "SYCL_Host", "CANN_Host", "MMAP"):
+            with self.subTest(host=dev):
+                self.assertEqual(buffer_tier(dev), "host")
+                self.assertFalse(is_gpu_device(dev))
+        for dev in ("RPC[10.0.0.2:50052]", "rpc[node1:50052]"):
+            with self.subTest(remote=dev):
+                self.assertEqual(buffer_tier(dev), "remote")
+                self.assertFalse(is_gpu_device(dev))
+        self.assertEqual(buffer_tier(""), "unknown")
+        self.assertFalse(is_gpu_device(""))
+
+    def test_parse_load_log_records_tiers_including_host_kv_and_lora(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(
+                "2026-12-17T10:00:00Z load_tensors:        CUDA0 model buffer size = 12000.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors:    CUDA_Host model buffer size = 48000.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors:   CPU_Mapped model buffer size = 16000.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors:   CPU_REPACK model buffer size =  4096.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors: RPC[10.0.0.2:50052] model buffer size = 8192.00 MiB\n"
+                "2026-12-17T10:00:01Z llama_context:       CUDA0 KV buffer size =  2048.00 MiB\n"
+                "2026-12-17T10:00:01Z llama_context:   CUDA_Host KV buffer size =  4096.00 MiB\n"
+                "2026-12-17T10:00:01Z llama_adapter:       CUDA0 LoRA buffer size =    64.00 MiB\n",
+                encoding="utf-8",
+            )
+            records = parse_load_log(str(path))
+        self.assertEqual(
+            [(r.device, r.tier, r.kind, r.bytes // MiB) for r in records],
+            [
+                ("CUDA0", "gpu", "weights", 12000),
+                ("CUDA_Host", "host", "weights", 48000),
+                ("CPU_Mapped", "host", "weights", 16000),
+                ("CPU_REPACK", "host", "weights", 4096),
+                ("RPC[10.0.0.2:50052]", "remote", "weights", 8192),
+                ("CUDA0", "gpu", "kv", 2048),
+                ("CUDA_Host", "host", "kv", 4096),
+                ("CUDA0", "gpu", "lora", 64),
+            ],
+        )
+        line = log_buffer_text(records[1], datetime(2026, 12, 17, 9, 59, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(line, "[host] CUDA_Host weights: 48000 MiB at 2026-12-17T10:00:00Z")
+        self.assertEqual(LoggedBuffer("CUDA_Host", "kv", 512 * MiB, None, None, "missing").tier, "host")
+
+    def test_llama_offload_flags_parse_and_stay_quiet_when_absent(self):
+        self.assertIsNone(parse_llama_offload(["llama-server", "-m", "m.gguf", "-c", "8192", "-ngl", "all"]))
+        self.assertIsNone(parse_llama_offload(["llama-server", "-m", "m.gguf", "-ngl", "99"], total_layers=32))
+        self.assertIsNone(parse_llama_offload(["llama-server", "-m", "m.gguf", "-ngl", "20"]))
+        self.assertIsNone(parse_llama_offload(["llama-server", "--api-key", "-cmoe"]))
+
+        cmd = [
+            "llama-server", "-m", "qwen3-moe.gguf", "--n-gpu-layers=20", "--cpu-moe",
+            "-ncmoe", "12", "--n-cpu-ffn=4", "--moe-cache-mib", "4096", "--moe-cache-fit",
+            "--no-kv-offload", "-ot", r"\.ffn_.*_exps\.=CUDA_Host,token_embd=CPU",
+            r"--override-tensor=blk\.0\.ffn_down=CUDA0",
+        ]
+        parsed = parse_llama_offload(cmd, total_layers=32)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.runtime, "llama.cpp")
+        self.assertEqual(parsed.n_gpu_layers, 20)
+        self.assertTrue(parsed.cpu_moe)
+        self.assertEqual(parsed.n_cpu_moe, 12)
+        self.assertEqual(parsed.n_cpu_ffn, 4)
+        self.assertEqual(parsed.moe_cache_mib, 4096)
+        self.assertTrue(parsed.moe_cache_fit)
+        self.assertFalse(parsed.kv_offload)
+        self.assertEqual(parsed.tensor_overrides, [
+            TensorOverride(r"\.ffn_.*_exps\.", "CUDA_Host", "host"),
+            TensorOverride("token_embd", "CPU", "host"),
+            TensorOverride(r"blk\.0\.ffn_down", "CUDA0", "gpu"),
+        ])
+        text = offload_text(parsed)
+        self.assertIn("runtime-configured, launch flags; not measured residency", text)
+        self.assertIn("MoE experts on CPU (all)", text)
+        self.assertIn("KV cache on CPU (--no-kv-offload)", text)
+        self.assertIn(r"\.ffn_.*_exps\.=CUDA_Host [host]", text)
+
+        self.assertTrue(parse_llama_offload(["llama-server", "-nkvo", "--kv-offload"]).kv_offload)
+        partial = parse_llama_offload(["llama-server", "-ncmoe", "-nkvo", "--moe-cache-mib=-10", "-ot", "badentry"])
+        self.assertIsNone(partial.n_cpu_moe)
+        self.assertIsNone(partial.moe_cache_mib)
+        self.assertFalse(partial.kv_offload)
+        self.assertEqual(partial.tensor_overrides, [])
+
+        entries = ",".join(f"blk.{i}.ffn=CPU" for i in range(MAX_TENSOR_OVERRIDES + 5))
+        bounded = parse_llama_offload(["llama-server", "-ot", entries])
+        self.assertEqual(len(bounded.tensor_overrides), MAX_TENSOR_OVERRIDES)
+        self.assertTrue(bounded.tensor_overrides_truncated)
+        self.assertIn("(+more)", offload_text(bounded))
+
+    def test_build_view_nkvo_omits_kv_from_gpu_segments_and_surfaces_offload_in_report(self):
+        model = gguf("qwen3moe", block_count=32, context_length=32768,
+                     **{"attention.head_count": 32, "attention.head_count_kv": 8,
+                        "attention.key_length": 128, "attention.value_length": 128})
+        model.layer_bytes = {i: 512 * MiB for i in range(32)}
+        model.tensor_bytes = 32 * 512 * MiB
+        d = ProcDetail(
+            7, "llama-server",
+            cmdline=["llama-server", "-m", "model.gguf", "-c", "8192", "--no-kv-offload", "-cmoe"],
+            models=[MappedModel("model.gguf", 16 * GiB, None, True, ["mapped"])],
+        )
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            view = build_view(d, 20 * GiB, 0, None)
+        self.assertFalse(any(s.kind == "kv" for s in view.segments))
+        self.assertIn(("compute + runtime (KV offload off)", "unknown"), [(s.label, s.kind) for s in view.segments])
+        self.assertTrue(any("--no-kv-offload" in n for n in view.notes))
+        self.assertTrue(any("MoE experts on host memory" in n for n in view.notes))
+        self.assertEqual(sum(s.bytes for s in view.segments), 20 * GiB)
+        s = snapshot()
+        s.procs[0] = ProcRow(d.pid, d.name, classify(d, {}), ProcGpu(dedicated=20 * GiB), d, view)
+        data = to_dict(s)["processes"][0]["llm"]["offload"]
+        self.assertEqual(data["runtime"], "llama.cpp")
+        self.assertEqual(data["provenance"], "runtime-configured")
+        self.assertTrue(data["cpu_moe"])
+        self.assertFalse(data["kv_offload"])
+        self.assertIn("Offload settings (runtime-configured, launch flags; not measured residency):", to_text(s))
+
+
+class LlamaOffloadUiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inspector_renders_llama_offload_and_tiered_log_history(self):
+        snap = snapshot()
+        row = snap.procs[0]
+        row.detail = ProcDetail(
+            10, "llama-server",
+            cmdline=["llama-server", "-m", "m.gguf", "-cmoe", "-nkvo", "-ot", r"\.ffn_.*_exps\.=CUDA_Host"],
+            create_time=datetime(2026, 12, 17, 9, 59, tzinfo=timezone.utc).timestamp(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(
+                "2026-12-17T10:00:00Z load_tensors: CUDA0 model buffer size = 1000 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors: CUDA_Host model buffer size = 4000 MiB\n"
+                "2026-12-17T10:00:01Z llama_context: CPU KV buffer size = 512 MiB\n",
+                encoding="utf-8",
+            )
+            row.llm = build_view(row.detail, row.gpu.dedicated, row.gpu.shared, None, str(path))
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+        self.assertIn("Offload settings (runtime-configured, launch flags; not measured residency):", text)
+        self.assertIn("MoE experts on CPU (all)", text)
+        self.assertIn("[gpu] CUDA0 weights: 1000 MiB", text)
+        self.assertIn("[host] CUDA_Host weights: 4000 MiB", text)
+        self.assertIn("[host] CPU kv: 512 MiB", text)
+
 

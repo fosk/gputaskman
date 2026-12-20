@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 from gputaskman import linux
 from gputaskman.collector import Collector, ProcRow, Snapshot, select_nv_device
@@ -443,10 +443,12 @@ class ContainerTests(unittest.TestCase):
     def sample(self, c, fake, holders, cuda):
         with patch.object(linux, "N", fake), patch.object(linux, "nvidia_holders", return_value=set(holders)), \
                 patch.object(linux, "has_cuda", side_effect=lambda pid: pid in cuda), \
-                patch.object(linux, "in_child_pid_namespace", return_value=self.child):
+                patch.object(linux, "in_child_pid_namespace", return_value=self.child), \
+                patch.object(linux, "nvidia_module_flavor", return_value=self.flavor):
             return c.sample()[0][KEY]
 
     child = True
+    flavor = None  # module flavor unknown unless a test sets it
 
     def snapshot(self, fake, detail=None, *, prober=None):
         with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
@@ -469,6 +471,7 @@ class ContainerTests(unittest.TestCase):
         with patch.object(linux, "N", fake), patch.object(linux, "nvidia_holders", return_value={547}), \
                 patch.object(linux, "has_cuda", return_value=True), \
                 patch.object(linux, "in_child_pid_namespace", return_value=self.child), \
+                patch.object(linux, "nvidia_module_flavor", return_value=self.flavor), \
                 patch("gputaskman.collector.BACKEND", "nvml"):
             snap = c.sample()
         c.inspector.get.assert_called_once_with(547)  # never inspect a host PID locally
@@ -709,6 +712,108 @@ class ContainerTests(unittest.TestCase):
         per = self.sample(c, fake, holders={10, 100}, cuda={10, 100})
         self.assertEqual({pid: (g.inferred, g.inferred_by) for pid, g in per.items()},
                          {10: (GiB, "order"), 100: (4 * GiB, "order")})
+
+    def test_driver_reporting_container_pids_gives_measured_local_rows(self):
+        # Measured on GB200 (driver 595.91.07, open kernel module) in a Docker container with its own PID
+        # namespace: NVML listed container PID 3512, which held /dev/nvidia* and mapped libcuda.
+        self.flavor = "open"
+        fake = FakeNvml(compute=[proc(3512, 9305063424)], samples=[sample(3512, 60)])
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            c = linux.LinuxCounters()
+        per = self.sample(c, fake, holders={3512, 3600}, cuda={3512})  # 3600: this monitor or nvidia-smi
+        self.assertEqual({pid: (g.dedicated, g.inferred_by, g.attributed) for pid, g in per.items()},
+                         {3512: (9305063424, "", True)})
+        self.assertEqual(per[3512].engines["compute"], 60)
+        self.assertEqual(c.host_procs, {})
+        data = to_dict(self.snapshot(FakeNvml(compute=[proc(547, 3 * GiB)], samples=[sample(547, 47)])))
+        row, = data["processes"]  # no duplicate (unresolved host PID) row
+        self.assertEqual((row["pid"], row["host"], row["vram_bytes"], row["gpu_pct"]), (547, None, 3 * GiB, 47))
+        self.assertIsNone(row["vram_inferred_by"])
+        self.assertEqual(data["attributed"], 3 * GiB)
+
+    def test_driver_reporting_host_pids_keeps_the_host_path(self):
+        fake = FakeNvml(compute=[proc(2029701, 3 * GiB)])
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            c = linux.LinuxCounters()
+        per = self.sample(c, fake, holders={547}, cuda={547})
+        self.assertEqual((per[547].dedicated, per[547].inferred, per[547].inferred_by), (0.0, 3 * GiB, "order"))
+        self.assertEqual(set(c.host_procs[KEY]), {2029701})
+
+    def test_one_unresolvable_pid_sends_the_whole_sample_down_the_host_path(self):
+        # Mixed: 547 is a local CUDA holder, 2029701 is not in this /proc. Neither becomes a measured local row.
+        self.flavor = "open"
+        fake = FakeNvml(compute=[proc(547, GiB), proc(2029701, 2 * GiB)])
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            c = linux.LinuxCounters()
+        per = self.sample(c, fake, holders={547, 563}, cuda={547, 563})
+        self.assertTrue(all(g.inferred_by == "order" and not g.attributed for g in per.values()))
+        self.assertEqual(set(c.host_procs[KEY]), {547, 2029701})
+        fake.compute.pop()  # next sample: every PID resolves locally again
+        per = self.sample(c, fake, holders={547, 563}, cuda={547, 563})
+        self.assertEqual({pid: (g.dedicated, g.inferred_by) for pid, g in per.items()}, {547: (GiB, "")})
+        self.assertEqual(c.host_procs, {})
+
+    def test_local_evidence_needs_libcuda_for_compute_and_excludes_this_monitor(self):
+        self.flavor = "open"
+        for holders, cuda in (({547}, set()), ({os.getpid()}, {os.getpid()})):
+            pid = next(iter(holders))
+            fake = FakeNvml(compute=[proc(pid, GiB)])
+            with self.subTest(pid=pid), patch.object(linux, "N", fake), \
+                    patch.object(linux, "is_wsl", return_value=False):
+                c = linux.LinuxCounters()
+                self.sample(c, fake, holders=holders, cuda=cuda)
+                self.assertEqual(set(c.host_procs[KEY]), {pid})
+
+    def test_full_coincidence_reads_as_local_only_on_the_open_module(self):
+        # A host-PID driver whose only PID equals a local CUDA holder's PID looks like a container-PID driver,
+        # so an unknown flavor keeps the host path; only the open module (measured) trusts the evidence. An
+        # unknown namespace never trusts it.
+        fake = FakeNvml(compute=[proc(100, GiB)])
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            c = linux.LinuxCounters()
+        per = self.sample(c, fake, holders={100}, cuda={100})
+        self.assertEqual((per[100].dedicated, per[100].inferred_by), (0.0, "order"))
+        self.assertEqual(set(c.host_procs[KEY]), {100})
+        self.flavor = "open"
+        per = self.sample(c, fake, holders={100}, cuda={100})
+        self.assertEqual((per[100].dedicated, per[100].inferred_by), (GiB, ""))
+        self.assertEqual(c.host_procs, {})
+        self.child = None
+        per = self.sample(c, fake, holders={100}, cuda={100})
+        self.assertEqual((per[100].inferred_by, set(c.host_procs[KEY])), ("order", {100}))
+
+    def test_proprietary_module_never_reads_a_matching_local_pid_as_local(self):
+        # 595.91.07 proprietary (x86, measured) listed host PIDs.
+        self.flavor = "proprietary"
+        fake = FakeNvml(compute=[proc(100, GiB)])
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            c = linux.LinuxCounters()
+        per = self.sample(c, fake, holders={100}, cuda={100})
+        self.assertEqual((per[100].inferred_by, set(c.host_procs[KEY])), ("order", {100}))
+
+    def test_open_module_still_needs_the_evidence(self):
+        self.flavor = "open"
+        fake = FakeNvml(compute=[proc(3512, GiB), proc(2029701, GiB)])
+        with patch.object(linux, "N", fake), patch.object(linux, "is_wsl", return_value=False):
+            c = linux.LinuxCounters()
+        per = self.sample(c, fake, holders={3512}, cuda={3512})
+        self.assertEqual(set(c.host_procs[KEY]), {3512, 2029701})
+        fake.compute.pop()
+        per = self.sample(c, fake, holders={3512}, cuda={3512})
+        self.assertEqual({pid: (g.dedicated, g.inferred_by) for pid, g in per.items()}, {3512: (GiB, "")})
+
+    def test_module_flavor_from_proc_version(self):
+        lines = {"NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  595.91.07  Release Build": "open",
+                 "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.82.09  Fri Aug 29 17:44:50 UTC 2025": "proprietary",
+                 "something else": None}
+        for line, want in lines.items():
+            linux.nvidia_module_flavor.cache_clear()
+            with self.subTest(line=line), patch("builtins.open", mock_open(read_data=line + "\n")):
+                self.assertEqual(linux.nvidia_module_flavor(), want)
+        linux.nvidia_module_flavor.cache_clear()
+        with patch("builtins.open", side_effect=OSError):
+            self.assertIsNone(linux.nvidia_module_flavor())
+        linux.nvidia_module_flavor.cache_clear()
 
     def test_namespace_detection(self):
         linux.in_child_pid_namespace.cache_clear()

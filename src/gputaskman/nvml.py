@@ -177,6 +177,21 @@ class Nvml:
             out.append(d)
         return out
 
+    def c2c_enabled(self, device: NvDevice) -> bool | None:
+        """Query only the selected device, using the NVML index from this sample, never the UI index."""
+        query = getattr(N, "nvmlDeviceGetC2cModeInfoV", None)
+        if _unsafe or query is None or not device.pci_bus or device.pci_bus in LOST:
+            return None
+        for index, handle in self.handles:
+            if index == device.index:
+                self._faulted = False
+                flag = getattr(self._read(query, handle), "isC2cEnabled", None)
+                if self._faulted:
+                    LOST.add(device.pci_bus)
+                    mark_unsafe()
+                return bool(flag) if flag in (0, 1) else None
+        return None
+
     def close(self) -> None:
         if self.ok:
             if not _unsafe:

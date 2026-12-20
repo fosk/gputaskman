@@ -75,7 +75,7 @@ def lmstudio_dirs() -> list[str]:
         try:
             with open(settings, encoding="utf-8") as f:
                 folder = json.load(f).get("downloadsFolder")
-            if folder:
+            if isinstance(folder, str) and folder.strip():
                 dirs.insert(0, folder)
         except (OSError, ValueError, AttributeError):
             pass
@@ -148,7 +148,8 @@ def store_name(path: str, lmstudio: list[str] | None = None) -> str | None:
         return f"{m[1]}/{m[2]}"
     full = os.path.normcase(os.path.abspath(path))
     for root in lmstudio if lmstudio is not None else lmstudio_dirs():
-        if full.startswith(root + os.sep):
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if full.startswith(prefix):
             parts = os.path.relpath(full, root).split(os.sep)
             if len(parts) >= 3:
                 # normcase lowercases on Windows; recover the original casing from the input path.

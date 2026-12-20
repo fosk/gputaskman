@@ -222,11 +222,12 @@ def main() -> None:
         found = enumerate_adapters()
         adapters = ordered_adapters(found)
         for i, adapter in enumerate(adapters):
-            if isinstance(adapter, TccAdapter):  # its LUID is made up from the PCI identity, so show the address
+            if isinstance(adapter, TccAdapter):
                 bus, device, function = adapter.pci_address
                 pci = f"{adapter.pci_domain:08x}:" if adapter.pci_domain else ""
+                luid = f", LUID 0x{adapter.luid:016x}" if adapter.has_pdh_luid else ""
                 print(f"{i}: {adapter.name} ({adapter.vendor}, {adapter.driver_model} compute-only, "
-                      f"PCI {pci}{bus:02x}:{device:02x}.{function:x})")
+                      f"PCI {pci}{bus:02x}:{device:02x}.{function:x}{luid})")
             else:
                 print(f"{i}: {adapter.name} ({adapter.vendor}, LUID 0x{adapter.luid & 0xffffffffffffffff:016x})")
             if adapter.identity_status:

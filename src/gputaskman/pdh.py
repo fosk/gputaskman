@@ -24,6 +24,10 @@ ENGINE_UNAVAILABLE_REASON = (
 )
 
 
+def valid_memory_counter(value: float) -> bool:
+    return 0 <= value < 1 << 63  # excludes non-finite values and unsigned -1
+
+
 def valid_engine_counter(value: float) -> bool:
     return math.isfinite(value) and 0 <= value <= MAX_PROCESS_ENGINE_PERCENT
 
@@ -137,6 +141,37 @@ class AdapterGpu:
     util_gpu: float | None = None
 
 
+class _MemorySums:
+    """A PID or adapter can have several PDH instances. Never report a partial sum."""
+
+    def __init__(self) -> None:
+        self.invalid: list[tuple[ProcGpu | AdapterGpu, str]] = []
+
+    def add(self, gpu: ProcGpu | AdapterGpu, attr: str, value: float, *, fallback: bool = False) -> None:
+        if not valid_memory_counter(value):
+            self.invalid.append((gpu, attr))
+            return
+        if fallback:
+            attr = f"wddm_{attr}_usage"
+        elif isinstance(gpu, ProcGpu):
+            gpu.available.add(attr)
+        setattr(gpu, attr, (getattr(gpu, attr) or 0.0) + value)
+
+    def finish(self) -> None:
+        # A bad instance may come before or after the good ones.
+        for gpu, attr in self.invalid:
+            if isinstance(gpu, AdapterGpu):
+                setattr(gpu, attr, None)
+                continue
+            gpu.available.discard(attr)
+            setattr(gpu, attr, 0.0)
+            if attr == "dedicated":
+                gpu.attributed = False  # Keep the unknown row visible to Snapshot.attributed.
+                gpu.wddm_dedicated_usage = None
+            elif attr == "shared":
+                gpu.wddm_shared_usage = None
+
+
 class GpuCounters:
     # Per-process "Dedicated/Shared Usage" count every allocation a process can *see*, including surfaces
     # shared from other processes: dwm.exe read 15+ GB on a 16 GB card and the per-process sum was 2x the
@@ -194,6 +229,8 @@ class GpuCounters:
             it = items[i]
             if it.FmtValue.CStatus in (0, 1):  # PDH_CSTATUS_VALID_DATA / NEW_DATA
                 out.append((it.szName, it.FmtValue.u.doubleValue))
+            elif key != "engine" and it.szName:
+                out.append((it.szName, -1.0))  # invalidate this memory field across all instances
         return out
 
     def sample(self) -> tuple[dict[int, dict[int, ProcGpu]], dict[int, AdapterGpu]]:
@@ -211,18 +248,14 @@ class GpuCounters:
                 p = procs[luid][pid] = ProcGpu(available=set())
             return p
 
+        memory = _MemorySums()
         for attr in ("dedicated", "shared", "committed"):
+            fallback = attr in getattr(self, "fallback_counters", set())
             for name, val in self._read(attr):
                 m = _PROC_RE.match(name)
                 if m:
                     p = proc(luid_key(m[2], m[3]), int(m[1]))
-                    if attr in getattr(self, "fallback_counters", set()):
-                        field_name = f"wddm_{attr}_usage"
-                        current = getattr(p, field_name)
-                        setattr(p, field_name, (current if current is not None else 0.0) + val)
-                    else:
-                        setattr(p, attr, getattr(p, attr) + val)
-                        p.available.add(attr)
+                    memory.add(p, attr, val, fallback=fallback)
         for name, val in self._read("engine"):
             m = _ENGINE_RE.match(name)
             if m:
@@ -255,8 +288,8 @@ class GpuCounters:
             for name, val in self._read(key):
                 m = _ADAPTER_RE.match(name)
                 if m:
-                    a = adapters[luid_key(m[1], m[2])]
-                    setattr(a, attr, (getattr(a, attr) or 0.0) + val)
+                    memory.add(adapters[luid_key(m[1], m[2])], attr, val)
+        memory.finish()
         return procs, adapters
 
     def close(self) -> None:

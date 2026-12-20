@@ -324,6 +324,54 @@ class SummaryTests(unittest.TestCase):
                 self.assertIn("VRAM used peaked at", text)
                 self.assertNotIn(f"{t:.3f} unix ({t:.3f} unix)", text)
 
+    def test_malformed_nonstring_process_fields_and_memory_note_fall_back_safely(self):
+        samples = [
+            snap(0, [proc(["bad-list"], GiB, 10, host={"bad": "dict"}),
+                     proc(123, MiB, 5, host=True),
+                     proc("", MiB, 1, host="windows"),
+                     proc("valid", GiB, 20, host="windows")]),
+            snap(1, [proc("valid", GiB, 30, host="")]),
+        ]
+        samples[0]["memory_note"] = ["not", "a", "string"]
+        samples[1]["memory_note"] = 404
+        result = summarize(samples)
+        text = to_text(result)
+        by = {(p["host"], p["name"]): p for p in result["runs"][0]["processes"]}
+        self.assertIsNone(result["runs"][0]["memory_note"])
+        self.assertIn((None, "?"), by)
+        self.assertEqual(by[(None, "?")]["peak_vram_bytes"], GiB + MiB)
+        self.assertIn(("windows", "?"), by)
+        self.assertEqual(by[("windows", "valid")]["peak_vram_bytes"], GiB)
+        self.assertIn((None, "valid"), by)
+        self.assertIn("W:valid", text)
+
+        # Valid string memory_note still surfaces alongside valid host/name labels.
+        samples[1]["memory_note"] = "shared memory excluded"
+        self.assertEqual(summarize(samples)["runs"][0]["memory_note"], "shared memory excluded")
+
+    def test_overflowing_gaps_spans_and_means_stay_finite_or_unknown(self):
+        # An overflowing timestamp gap (-1e308 -> 1e308) must split runs instead of becoming inf <= inf.
+        split = summarize([snap(-1e308, used=1e308), snap(1e308, used=1e308)])
+        self.assertEqual(len(split["runs"]), 2)
+        self.assertEqual(split["runs"][0]["seconds"], 0.0)
+        self.assertIn("2 run(s)", to_text(split))
+
+        # Finite-step runs whose total span still overflows render as n/a without OverflowError.
+        gradual = [snap(t, used=1e308) for t in (-1e308, -0.5e308, 0.0, 0.5e308, 1e308)]
+        result = summarize(gradual)
+        run = result["runs"][0]
+        self.assertIsNone(run["seconds"])
+        self.assertEqual(run["metrics"]["vram_used"]["avg"], 1e308)
+        json.dumps(result, allow_nan=False)
+        self.assertIn("over n/a", to_text(result))
+
+        # Repeated DBL_MAX stays finite instead of rounding past inf, and overflowing process sums drop to None.
+        dbl_max = 1.7976931348623157e+308
+        maxed = summarize([snap(t, [proc("dup", 1e308), proc("dup", 1e308)], used=dbl_max) for t in (0, 1, 2)])
+        self.assertEqual(maxed["runs"][0]["metrics"]["vram_used"]["avg"], dbl_max)
+        self.assertIsNone(maxed["runs"][0]["processes"][0]["peak_vram_bytes"])
+        json.dumps(maxed, allow_nan=False)
+
 
 if __name__ == "__main__":
     unittest.main()

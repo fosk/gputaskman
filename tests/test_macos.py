@@ -177,6 +177,28 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(macos.graphics_bytes(missing), 10)
         none = {"categories": {"MALLOC_SMALL": {"dirty": 1, "swapped": 9}}}
         self.assertEqual(macos.graphics_swapped(none), 0)
+        self.assertEqual(macos.graphics_bytes(none), 0)
+
+    def test_graphics_bytes_and_measure_reject_missing_or_malformed_payloads(self):
+        for bad in (None, float("nan"), float("inf"), float("-inf"), -1, True, "0"):
+            bad_row = {"categories": {"IOAccelerator (graphics)": {"dirty": bad}}}
+            self.assertIsNone(macos.graphics_bytes(bad_row), bad)
+        self.assertIsNone(macos.graphics_bytes({"categories": {"IOAccelerator (graphics)": {}}}))
+        self.assertIsNone(macos.graphics_bytes({"categories": ["not-a-dict"]}))
+        self.assertIsNone(macos.graphics_swapped({"categories": ["not-a-dict"]}))
+
+        for payload in (
+            ["not-a-dict"],
+            {"processes": "not-a-list"},
+            {"processes": ["not-a-dict", {"pid": 42, "categories": {"IOAccelerator (graphics)": {"dirty": None}}}]},
+            {"processes": [{"pid": 42, "categories": {"IOAccelerator (graphics)": {}}}]},
+        ):
+            def run(args, payload=payload, **kw):
+                with open(args[args.index("-j") + 1], "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+
+            poller = macos.FootprintPoller(run=run, clock=lambda: 0.0)
+            self.assertIsNone(poller.measure(42), payload)
 
     def test_physical_memory_without_sysconf(self):
         with patch.object(macos.os, "sysconf", side_effect=AttributeError, create=True):

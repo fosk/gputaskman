@@ -20,15 +20,16 @@ from textual.worker import get_current_worker
 
 from . import __version__
 from .collector import BACKEND, Collector, ProcRow, Snapshot, enumerate_adapters, ordered_adapters
-from .dxgi import VENDOR_NVIDIA
 from .host import HostSample, HostSampler
-from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, redact_cmdline, server_gauge_text, vllm_rate_text
+from .grace import NumaCache
+from .llm import LOG_HISTORY_LABEL, gb, log_buffer_text, offload_text, redact_cmdline, server_gauge_text, vllm_rate_text
 from .nvml import NvDevice, format_metric
+from .procinfo import VLLM_PIPELINE_NOTE
 from .recovery import LiveCollectors
 from .vllm_endpoints import EndpointSampler
 from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
-                     inferred_note, intel_memory_note, macos_memory_label, macos_note, vram_label, vram_total_label,
-                     wddm_fallback_note, wsl_note)
+                     c2c_line, inferred_note, intel_memory_note, macos_memory_label, macos_note, numa_line, numa_note,
+                     vram_label, vram_total_label, wddm_fallback_note, wsl_note)
 
 # Width of the " used / total" label on the VRAM line; " 999.99 GB / 999.99 GB" is 22, so labels up to 1 TB line up.
 USED_LABEL_WIDTH = 22
@@ -55,14 +56,7 @@ def vram_prefix(s: Snapshot) -> str:
 
 def vram_tail(s: Snapshot) -> tuple[float | None, float | None]:
     """free and shared(RAM) for the end of the VRAM line; None for one that isn't shown."""
-    nv = s.nv
-    free = None
-    if s.vram_used is not None and s.vram_total and s.shared_is_spill and not intel_memory_note(s):
-        nvml_memory = (s.backend == "nvml" or
-                       (s.backend == "wsl" and ((s.adapter and s.adapter.vendor_id == VENDOR_NVIDIA) or
-                                                (nv and nv.source == "NVML"))))
-        free = nv.mem_free if nvml_memory and nv and nv.source == "NVML" else (
-            None if nvml_memory else max(s.vram_total - s.vram_used, 0))
+    free = s.vram_free if s.shared_is_spill or s.c2c_enabled else None
     shared = s.shared_used if s.shared_used is not None and s.shared_used > 64 << 20 else None
     return free, shared
 
@@ -124,6 +118,8 @@ EXPLAIN_NON_WINDOWS = {
 
 def explain(r: ProcRow) -> str:
     """The kind's one-paragraph explanation, in the wording that fits the OS the process runs on."""
+    if r.detail.vllm_pipeline_worker:
+        return VLLM_PIPELINE_NOTE
     on_windows = BACKEND == "wddm" or r.origin == "windows"
     if not on_windows and r.kind in EXPLAIN_NON_WINDOWS:
         return EXPLAIN_NON_WINDOWS[r.kind]
@@ -141,7 +137,7 @@ This display-only choice applies to all GPUs and resets to full when the app res
 | Layer | Source | Works for |
 |---|---|---|
 | **Device** telemetry | NVML, AMD ADL, optional AMD SMI, Intel WDDM activity on Windows; amdgpu or Intel (i915) sysfs on Linux | availability varies by GPU and driver |
-| **Per-process** VRAM, shared RAM, per-engine load | Windows WDDM counters (dxgkrnl); DRM fdinfo for amdgpu or Intel (i915) on Linux | workloads visible to WDDM or DRM |
+| **Per-process** VRAM, shared RAM, per-engine load | Windows GPU counters (dxgkrnl); DRM fdinfo for amdgpu or Intel (i915) on Linux | workloads visible to WDDM, matched MCDM or DRM |
 | **Which runtime** (CUDA, HIP, Vulkan, D3D12, ggml, ONNX, PyTorch...) | DLLs mapped in the process | everything |
 | **Which model file** | memory-mapped files + command line | llama.cpp, stable-diffusion.cpp, LM Studio, Ollama |
 | **Model name & kind** (LLM, decision, embedding, speech) | GGUF header, Ollama/LM Studio/Hugging Face stores, local server APIs | GGUF family |
@@ -161,7 +157,11 @@ GGUF kind is missing. It does not confirm the kind, GPU residency, or execution.
 candidates remain unproven; engine activity is measured per process, not per model.
 
 **Linux / WSL:** on native Linux, per-process VRAM and SM/encoder/decoder load come from NVML
-(no shared-memory or commit counters exist there, so those columns stay blank). **AMD GPUs on Linux**
+(no shared-memory or commit counters exist there, so those columns stay blank). On **Grace Hopper
+and Grace Blackwell** systems where NVML confirms NVLink-C2C, the device panel shows CPU NUMA
+capacities (and the selected GPU's HBM NUMA node when online in sysfs), and the inspector shows
+each local process's resident `/proc/<pid>/numa_maps` placement without adding CPU RAM or mapped
+HBM to VRAM or spill. **AMD GPUs on Linux**
 (`amdgpu`) use sysfs for the device and DRM fdinfo (`/proc/<pid>/fdinfo`) per process: VRAM,
 GTT (GPU memory in system RAM, shown as Shared), and gfx/compute/video engine time (`n/a` for a new client's
 first sample and for ROCm/HIP processes: their compute runs on `/dev/kfd` queues the kernel doesn't time per
@@ -204,7 +204,8 @@ process ("Local Usage" when available). The adapter counter is the total, not th
 **Shared** = GPU-accessible system RAM. This can include pinned host buffers or intentional
 allocations, not just overflow. Large usage under VRAM pressure can indicate fallback;
 the counter alone does not prove it. An LLM's Shared turns red only when its GPU has less
-than 10% of its VRAM free, or free VRAM is unknown.
+than 10% of its VRAM free, or free VRAM is unknown. On Windows and WSL2, confirmed NVLink-C2C
+suppresses this warning. Shared CPU RAM stays separate from local VRAM.
 
 **PAGED** on Windows is max(Total Committed - Local Usage - Non Local Usage, 0), an estimate of
 non-resident committed memory, not a measured eviction count or proof of pagefile activity.
@@ -420,8 +421,10 @@ class GpuTaskManager(App):
                    list(range(len(ordered_adapters(enumerate_adapters())))) or [0])
         with ExitStack() as stack:
             collectors = []
+            numa_cache = NumaCache()
             for index in indices:
                 collector = Collector(index, scan_budget=Collector.SCAN_BUDGET / len(indices),
+                                      numa_cache=numa_cache,
                                       host=self.host and not (BACKEND == "wsl" and len(indices) > 1))
                 if BACKEND == "wsl" and len(indices) > 1 and self.host:
                     collector.host_status = "off (multi-GPU WSL host matching is not validated; use --gpu N)"
@@ -698,10 +701,14 @@ class GpuTaskManager(App):
             legend.append("\n     " + wsl_note(s), style="grey62")
         if s.backend == "metal":
             legend.append("\n     " + macos_note(s), style="grey62")
+        if line := c2c_line(s):
+            legend.append("\n     " + line, style="grey62")
         if intel_memory_note(s):
             legend.append("\n     " + intel_memory_note(s), style="grey62")
         if s.counter_status:
             legend.append("\n     " + s.counter_status, style="grey62")
+        if s.c2c_note:
+            legend.append("\n     " + s.c2c_note, style="grey62")
         if s.process_status:
             legend.append(f"\n     DRM process scan: {s.process_status}.", style="grey62")
 
@@ -983,6 +990,9 @@ class GpuTaskManager(App):
             hdr.append("   runtime ", style="grey62")
             hdr.append(" ".join(r.detail.runtimes), style="cyan")
         out.append(hdr)
+        if line := numa_line(s, r):
+            out.append(Text(line))
+            out.append(Text(numa_note(s), style="grey62"))
         if s.backend == "nvml" and r.gpu.engine_reason:
             out.append(Text(r.gpu.engine_reason, style="grey62"))
         if wddm_fallback_note(r.gpu):
@@ -1045,6 +1055,8 @@ class GpuTaskManager(App):
                 legend.append(f"{x.label} {gb(x.bytes)}", style="bold" if x.exact else "")
                 legend.append("  ")
             out.append(legend)
+            if offload_line := offload_text(v.offload):
+                out.append(Text(offload_line, style="cyan"))
             if v.log:
                 out.append(Text(LOG_HISTORY_LABEL, style="green"))
                 out.append(Text("\n".join(log_buffer_text(record, r.detail.create_time) for record in v.log)))
